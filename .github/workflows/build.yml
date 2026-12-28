@@ -1,0 +1,33 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: xcodebuild -version && swift --version
+      - name: Test the gap, battery and memory calculations
+        run: swift test --package-path Core
+      - name: Build for iPhone
+        run: |
+          set -o pipefail
+          xcodebuild build -project LockedRecorder.xcodeproj -scheme LockedRecorder \
+            -destination 'generic/platform=iOS' -configuration Release \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO | grep -E 'error|warning:|BUILD'
+      - name: Check the built Info.plist
+        run: |
+          plutil -p build/Build/Products/Release-iphoneos/LockedRecorder.app/Info.plist | grep -A2 -E 'UIBackgroundModes|NSMicrophone|UIFileSharing|MinimumOS'

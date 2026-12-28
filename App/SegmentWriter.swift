@@ -1,0 +1,142 @@
+import AVFAudio
+import RecorderCore
+
+/// Takes buffers from the engine's tap, writes them to short .m4a files and feeds the gap detector.
+///
+/// An .m4a can't be played until it is closed, so a crash loses the open file. Five-minute files
+/// keep that loss small.
+final class SegmentWriter: @unchecked Sendable {
+    static let segmentLength = 300.0
+
+    private let folder: URL
+    private let log: (LogEntry.Kind, String?, RawGap?, Double?) -> Void
+    private let toSessionTime: (Double) -> Double
+    private let lock = NSLock()
+
+    private var detector = GapDetector()
+    private var file: AVAudioFile?
+    private var fileName = ""
+    private var fileFrames: AVAudioFramePosition = 0
+    private var index = 0
+    private var lastArrival: Double?
+    private var gapCount = 0
+    private var gapSeconds = 0.0
+    private var writeFailing = false
+    private var finished = false
+
+    init(folder: URL, toSessionTime: @escaping (Double) -> Double,
+         log: @escaping (LogEntry.Kind, String?, RawGap?, Double?) -> Void) {
+        self.folder = folder
+        self.toSessionTime = toSessionTime
+        self.log = log
+    }
+
+    struct Status {
+        var lastArrival: Double?
+        var zeroRun: Double
+        var gapCount: Int
+        var gapSeconds: Double
+    }
+
+    var status: Status {
+        lock.withLock {
+            Status(lastArrival: lastArrival, zeroRun: detector.currentZeroRun,
+                   gapCount: gapCount, gapSeconds: gapSeconds)
+        }
+    }
+
+    /// Runs on the tap's thread, which isn't the realtime audio thread, so it can write to disk.
+    func handle(_ buffer: AVAudioPCMBuffer, time: AVAudioTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished, buffer.frameLength > 0 else { return }
+
+        let duration = Double(buffer.frameLength) / buffer.format.sampleRate
+        let arrival = Clock.now()
+        let start = time.isHostTimeValid ? Clock.continuous(hostTime: time.hostTime) : arrival - duration
+        lastArrival = arrival
+
+        do {
+            try write(buffer)
+            writeFailing = false
+        } catch {
+            // Not passed to the detector, so audio that didn't reach the disk shows up as a gap.
+            closeFile()
+            if !writeFailing { log(.writeFailed, Self.describe(error), nil, nil) }
+            writeFailing = true
+            return
+        }
+        if detector.firstBufferStart == nil { log(.firstBuffer, nil, nil, nil) }
+        record(detector.ingest(start: toSessionTime(start), duration: duration, isAllZero: Self.isAllZero(buffer)))
+    }
+
+    /// Called whenever the engine goes down, so the file is safe on disk during a long phone call.
+    func closeSegment() {
+        lock.withLock { closeFile() }
+    }
+
+    func finish() {
+        lock.withLock {
+            guard !finished else { return }
+            finished = true
+            closeFile()
+            record(detector.finish(at: toSessionTime(Clock.now())))
+        }
+    }
+
+    private func write(_ buffer: AVAudioPCMBuffer) throws {
+        // AirPods and the built-in microphone run at different sample rates, and a file has only one.
+        if let file, file.processingFormat != buffer.format
+            || Double(fileFrames) / file.processingFormat.sampleRate >= Self.segmentLength {
+            closeFile()
+        }
+        if file == nil {
+            index += 1
+            fileName = String(format: "%04d.m4a", index)
+            file = try AVAudioFile(
+                forWriting: folder.appendingPathComponent(fileName),
+                settings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: buffer.format.sampleRate,
+                    AVNumberOfChannelsKey: buffer.format.channelCount,
+                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+                ],
+                commonFormat: buffer.format.commonFormat,
+                interleaved: buffer.format.isInterleaved)
+            fileFrames = 0
+            log(.segmentOpened, fileName, nil, nil)
+        }
+        try file?.write(from: buffer)
+        fileFrames += AVAudioFramePosition(buffer.frameLength)
+    }
+
+    private func closeFile() {
+        guard let file else { return }
+        let seconds = Double(fileFrames) / file.processingFormat.sampleRate
+        self.file = nil // AVAudioFile finalises the file when it is released.
+        log(.segmentClosed, fileName, nil, seconds)
+    }
+
+    private func record(_ gaps: [RawGap]) {
+        for gap in gaps {
+            gapCount += 1
+            gapSeconds += gap.duration
+            log(.gap, gap.kind.rawValue, gap, nil)
+        }
+    }
+
+    private static func isAllZero(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let channels = buffer.floatChannelData else { return false }
+        let count = Int(buffer.frameLength) * buffer.stride
+        for channel in 0..<(buffer.format.isInterleaved ? 1 : Int(buffer.format.channelCount)) {
+            // Real microphone noise ends this loop within a sample or two.
+            for i in 0..<count where channels[channel][i] != 0 { return false }
+        }
+        return true
+    }
+
+    static func describe(_ error: Error) -> String {
+        let error = error as NSError
+        return "\(error.domain) \(error.code)"
+    }
+}
