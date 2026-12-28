@@ -104,7 +104,7 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         let gaps = CauseResolver.resolve([RawGap(start: 10, end: 20, kind: .zeros), RawGap(start: 20, end: 20.4, kind: .missing)],
                                          entries: [LogEntry(t: 20, kind: .watchdogFired)])
         #expect(gaps.count == 1)
-        #expect(gaps[0].cause == .silentMicrophone && gaps[0].alsoSeen == [.engineStalled])
+        #expect(gaps[0].cause == .silentMicrophone && gaps[0].alsoSeen.isEmpty)
     }
 }
 

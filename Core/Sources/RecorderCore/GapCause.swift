@@ -74,8 +74,12 @@ public enum CauseResolver {
                 if let cause = RouteDetail.cause(entry.detail) { add(cause) }
             }
             if near.contains(where: { $0.kind == .writeFailed }) { add(.writeFailed) }
-            if gap.hasZeros { add(.silentMicrophone) }
-            if near.contains(where: { $0.kind == .watchdogFired }) { add(.engineStalled) }
+            // The watchdog also fires for zeros, but then the engine was still delivering buffers.
+            if gap.hasZeros {
+                add(.silentMicrophone)
+            } else if near.contains(where: { $0.kind == .watchdogFired }) {
+                add(.engineStalled)
+            }
 
             let evidence = near
                 .filter { ![.sample, .gap, .segmentOpened, .segmentClosed].contains($0.kind) }

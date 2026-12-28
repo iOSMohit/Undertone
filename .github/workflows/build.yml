@@ -17,7 +17,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Versions
         run: xcodebuild -version && swift --version
       - name: Test the gap, battery and memory calculations
