@@ -28,11 +28,11 @@ Phone, iOS version and battery health:
 
 Limits known before testing:
 
-- **iOS may refuse to give the microphone back after a call while the phone is locked.** Other developers [report this](https://developer.apple.com/forums/thread/813278). The app retries for about 30 seconds, then shows a notification asking you to open it. Everything until then is lost, and is logged as part of the gap.
+- **iOS may refuse to give the microphone back after a call while the phone is locked.** Other developers [report this](https://developer.apple.com/forums/thread/813278). The app retries for about 10 seconds, then shows a notification asking you to open it. While recording is paused, another one repeats every five minutes, even if iOS has suspended the app. Everything until then is lost, and is logged as part of the gap.
 - **Audio during an answered call or a Siri request is lost.** iOS gives them the microphone.
 - **iOS doesn't tell apps that Siri was the interruption.** The app labels a gap "Siri (inferred)" when no call was active and the system changed its voice prompt style, which it does while Siri is talking. Otherwise the gap says "Other interruption".
 - **Battery readings are coarse.** Since iOS 17, developers report that apps [see the level in 5% steps](https://developer.apple.com/forums/thread/732903). The app times the drop between two steps, so a useful number takes several hours.
-- **If iOS or the user kills the app, recording stops until it is opened again.** Up to five minutes of audio from the unfinished file is lost too.
+- **If iOS or the user kills the app, recording stops until it is opened again.** Up to five minutes of audio from the unfinished file is lost too. The report counts everything up to the next launch as lost.
 - **Some phones may record silence with no error.** There is [one report](https://developer.apple.com/forums/thread/859006) of an iPhone 18 Pro returning only zeros overnight. The app detects this and restarts the audio engine, but nobody has confirmed that a restart fixes it.
 
 Found during testing: nothing yet.
@@ -48,7 +48,8 @@ Found during testing: nothing yet.
 | Call or Siri takes the microphone | Closes the current file, then takes the microphone back when iOS says the interruption is over, the call ends, or the app is opened. |
 | Phone rings, not answered | Asks iOS not to interrupt the recording for this. |
 | AirPods connect or disconnect | Rebuilds the engine in the new sample rate and starts a new file. |
-| No audio for 3 s, or only zeros for 10 s | Restarts the engine, waiting longer each time if that doesn't help. |
+| No audio for 3 s, or only zeros for 10 s | Restarts the engine, waiting longer each time until real audio arrives. Alerts you at the third restart. |
+| Audio can't be saved | Stops, alerts you and shows the reason. Recording won't start with less than 500 MB free. |
 
 **Finding gaps.** Each buffer's capture time is compared with the end of the previous one. A difference over 20 ms is a gap, and so is a second or more of exact zeros. This doesn't depend on iOS announcing anything. Times come from a clock that keeps running while the phone sleeps.
 
@@ -76,4 +77,4 @@ Repeat the AirPods part with **Use the AirPods microphone** turned off to see wh
 
 ## Tests
 
-`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, and recovery of a log cut off by a crash. Interruptions, the microphone and battery drain can't be tested without a phone.
+`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, and the rules for retries, restarts and alerts. Interruptions, the microphone and battery drain can't be tested without a phone.
