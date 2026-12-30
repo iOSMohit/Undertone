@@ -82,7 +82,10 @@ public struct RecoveryPolicy: Sendable {
 
     public mutating func handle(_ event: Event, at now: Double) -> [Action] {
         if event == .started {
+            // A retry from the previous session may still be on its way.
+            let number = retryNumber
             self = RecoveryPolicy()
+            retryNumber = number
             state = .recording
             engineStartedAt = now
             return []

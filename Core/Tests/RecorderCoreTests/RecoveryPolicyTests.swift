@@ -197,4 +197,16 @@ private struct Phone {
         phone.run(60)
         #expect(phone.starts.isEmpty && !phone.alerting && phone.policy.state == .idle)
     }
+
+    @Test func aRetryFromTheLastSessionIsIgnored() {
+        var phone = Phone()
+        phone.callBegins()
+        phone.send(.interruptionEnded)
+        phone.send(.stopped)
+        phone.send(.started)
+        phone.send(.interruptionBegan)
+        phone.send(.interruptionEnded)
+        #expect(phone.retries.count == 2)
+        #expect(phone.retries[0].number != phone.retries[1].number)
+    }
 }
