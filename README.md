@@ -6,7 +6,7 @@ Requires iOS 18 or later. Built with Xcode 27.
 
 ## Results
 
-**Not measured yet.** These numbers can only come from a real iPhone, so they stay empty until the runs below are done.
+**Answered calls are tested on an iPhone. Everything else is not measured yet,** including Siri, AirPods, battery and memory over several hours. Those rows stay empty until the runs below are done.
 
 | Run | Length | Screen locked | Audio captured | Battery per hour | Peak memory | Memory growth |
 |---|---|---|---|---|---|---|
@@ -16,17 +16,22 @@ Requires iOS 18 or later. Built with Xcode 27.
 
 | Event | Times tried | Recovered while locked | Audio lost each time | Labelled correctly |
 |---|---|---|---|---|
-| Call answered | | | | |
+| Call answered | 2 | 2 of 2 | The call plus about 0.6 s | 2 of 2 |
 | Call declined | | | | |
 | Siri | | | | |
 | AirPods connected | | | | |
 | AirPods disconnected | | | | |
 
-Phone, iOS version and battery health:
+Phone: iPhone 15 Pro Max, iOS 27.2.1. The two calls, on the current version with the phone locked:
+
+| Gap | Recording restarted after the call ended |
+|---|---|
+| 84.3 s | 0.6 s |
+| 612.2 s | 0.6 s |
 
 ## What it couldn't solve
 
-Limits known before testing:
+Known limits:
 
 - **iOS may refuse to give the microphone back after a call while the phone is locked.** Other developers [report this](https://developer.apple.com/forums/thread/813278). The app retries for about 10 seconds, then shows a notification asking you to open it. While recording is paused, another one repeats every five minutes, even if iOS has suspended the app. Everything until then is lost, and is logged as part of the gap.
 - **Audio during an answered call or a Siri request is lost.** iOS gives them the microphone.
@@ -35,7 +40,10 @@ Limits known before testing:
 - **If iOS or the user kills the app, recording stops until it is opened again.** Up to five minutes of audio from the unfinished file is lost too. The report counts everything up to the next launch as lost.
 - **Some phones may record silence with no error.** There is [one report](https://developer.apple.com/forums/thread/859006) of an iPhone 18 Pro returning only zeros overnight. The app detects this and restarts the audio engine, but nobody has confirmed that a restart fixes it.
 
-Found during testing: nothing yet.
+Found during testing:
+
+- **iOS can suspend the app during a call.** In both calls above it took back the app's background time after about 31 seconds, then woke the app when the call ended. Apple doesn't promise this, so a longer call could behave differently.
+- **An earlier version was terminated during a call.** It asked for more background time every five seconds while paused. The app now asks once when a pause starts and once when it recovers, and both calls since then have passed. That this was the cause is likely but not proven, because there was no crash log.
 
 ## How it works
 
