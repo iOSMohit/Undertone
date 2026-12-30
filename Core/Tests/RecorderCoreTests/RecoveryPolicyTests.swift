@@ -13,6 +13,8 @@ private struct Phone {
     var immediateAlerts = 0
     var starts: [Double] = []
     var stoppedForSaving = false
+    var backgroundRequests = 0
+    var hasBackgroundTime = false
     private var engineRunning = false
     private var lastBuffer: Double?
     private var lastReal: Double?
@@ -38,6 +40,10 @@ private struct Phone {
             case .alertNow: immediateAlerts += 1
             case .cancelAlerts: alerting = false
             case .logWatchdog: break
+            case .beginBackgroundTime:
+                backgroundRequests += 1
+                hasBackgroundTime = true
+            case .endBackgroundTime: hasBackgroundTime = false
             case .stopBecauseSavingFails:
                 stoppedForSaving = true
                 send(.stopped)
@@ -187,6 +193,18 @@ private struct Phone {
         phone.failedSaves = 3
         phone.run(5)
         #expect(phone.stoppedForSaving && phone.policy.state == .idle)
+    }
+
+    @Test func backgroundTimeIsNotAskedForAgainDuringALongCall() {
+        var phone = Phone()
+        phone.callBegins()
+        phone.run(600)
+        #expect(phone.backgroundRequests == 1)
+        phone.microphoneAvailable = true
+        phone.send(.callEnded(anotherCallActive: false))
+        #expect(phone.backgroundRequests == 2)
+        phone.run(1)
+        #expect(phone.policy.state == .recording && !phone.hasBackgroundTime)
     }
 
     @Test func nothingHappensAfterStop() {

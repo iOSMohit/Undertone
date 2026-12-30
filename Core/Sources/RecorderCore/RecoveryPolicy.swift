@@ -42,6 +42,9 @@ public struct RecoveryPolicy: Sendable {
         case cancelAlerts
         case logWatchdog(String)
         case stopBecauseSavingFails
+        /// Asked for once when a pause starts and once when recovery starts, never while waiting.
+        /// Asking again each time iOS takes the time back can get the app killed.
+        case beginBackgroundTime, endBackgroundTime
     }
 
     /// What the app sees when it checks on the recording every few seconds.
@@ -98,12 +101,12 @@ public struct RecoveryPolicy: Sendable {
         case .stopped:
             state = .idle
             retryNumber += 1
-            return [.cancelAlerts]
+            return [.cancelAlerts, .endBackgroundTime]
         case .interruptionBegan:
             guard state != .interrupted else { return [] }
             state = .interrupted
             retryNumber += 1
-            return [.stopEngine] + scheduleAlert()
+            return [.beginBackgroundTime, .stopEngine] + scheduleAlert()
         case .interruptionEnded:
             return state == .recording ? [] : resume()
         case .callEnded(let anotherCallActive):
@@ -119,7 +122,7 @@ public struct RecoveryPolicy: Sendable {
         case .engineStarted:
             state = .recording
             engineStartedAt = now
-            return []
+            return [.endBackgroundTime]
         case .engineFailed:
             return engineFailed()
         case .retryDue(let number):
@@ -132,7 +135,7 @@ public struct RecoveryPolicy: Sendable {
     private mutating func resume() -> [Action] {
         state = .resuming
         failures = 0
-        return scheduleAlert() + [retry()]
+        return [.beginBackgroundTime] + scheduleAlert() + [retry()]
     }
 
     private mutating func retry() -> Action {
@@ -146,7 +149,7 @@ public struct RecoveryPolicy: Sendable {
         failures += 1
         if failures < Self.retryDelays.count { return [.stopEngine, retry()] }
         state = .needsUser
-        return [.stopEngine, .alertNow]
+        return [.stopEngine, .alertNow, .endBackgroundTime]
     }
 
     private mutating func check(_ health: Health, _ now: Double) -> [Action] {

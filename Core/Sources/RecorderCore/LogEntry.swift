@@ -18,6 +18,8 @@ public struct LogEntry: Codable, Equatable, Sendable {
         case watchdogFired
         case writeFailed
         case appForeground, appBackground
+        /// iOS took back the time it gives an app to finish work in the background.
+        case backgroundTimeExpired
         case screenLocked, screenUnlocked
         case gap
         case sample

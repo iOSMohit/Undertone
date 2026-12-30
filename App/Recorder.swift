@@ -237,12 +237,9 @@ final class Recorder: NSObject, @unchecked Sendable {
             case .stopBecauseSavingFails:
                 end(failure: "Recording stopped because it couldn't be saved. Your iPhone's storage may be full.")
                 alertNow("Recording stopped", "It couldn't be saved. Your iPhone's storage may be full.")
+            case .beginBackgroundTime: beginBackgroundTask()
+            case .endBackgroundTime: endBackgroundTask()
             }
-        }
-        // Ask iOS for time to recover, and give it back once there is nothing left to try.
-        switch state {
-        case .interrupted, .resuming: beginBackgroundTask()
-        case .idle, .recording, .needsUser: endBackgroundTask()
         }
     }
 
@@ -451,7 +448,10 @@ final class Recorder: NSObject, @unchecked Sendable {
     private func beginBackgroundTask() {
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "resume recording") { [weak self] in
-            self?.queue.sync { self?.endBackgroundTask() }
+            self?.queue.sync {
+                self?.log(.backgroundTimeExpired)
+                self?.endBackgroundTask()
+            }
         }
     }
 
