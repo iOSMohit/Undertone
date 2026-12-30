@@ -19,7 +19,8 @@ public struct MemoryUse: Equatable, Sendable {
 public struct SessionReport: Sendable {
     public var startedAt: Date?
     public var device: String?
-    /// From the first captured buffer to the end of the session.
+    /// From the first captured buffer to the end of the session. If audio was late or never came,
+    /// from the moment the session started.
     public var elapsed: Double
     public var gaps: [Gap]
     public var battery: BatteryUse?
@@ -27,6 +28,8 @@ public struct SessionReport: Sendable {
     public var memory: MemoryUse?
     public var lockedSeconds: Double
     public var endedUnexpectedly: Bool
+    /// The last line logged before the app was terminated.
+    public var lastSignOfLife: Double?
     public var samples: [(t: Double, sample: Sample)]
     /// Audio in finished files. Includes runs of zeros, because those are written too.
     public var writtenSeconds: Double
@@ -41,15 +44,21 @@ public struct SessionReport: Sendable {
         let start = entries.first { $0.kind == .sessionStarted }
         device = start?.detail
         self.startedAt = startedAt
-        let first = entries.first { $0.kind == .firstBuffer }?.t
+        let first = entries.first { $0.kind == .firstBuffer }.map { $0.seconds ?? $0.t } ?? 0
         let last = entries.map(\.t).max() ?? 0
         let end = entries.last { $0.kind == .sessionStopped || $0.kind == .sessionRecovered }?.t ?? last
-        elapsed = first.map { max(0, end - $0) } ?? 0
+        // A late start is in the gap list, so it has to be in the length too.
+        let startedLate = entries.contains { $0.gap?.start == 0 }
+        elapsed = max(0, end - (startedLate ? 0 : first))
 
         var raw = entries.compactMap(\.gap)
+        if raw.isEmpty, end > GapDetector.startupTolerance, !entries.contains(where: { $0.kind == .firstBuffer }) {
+            raw = [RawGap(start: 0, end: end, kind: .missing)]
+        }
         endedUnexpectedly = entries.contains { $0.kind == .sessionRecovered }
         if endedUnexpectedly {
             raw = Self.addingLostSegment(to: raw, entries: entries, end: end)
+            lastSignOfLife = entries.last { $0.kind != .sessionRecovered }?.t
         }
         gaps = CauseResolver.resolve(raw, entries: entries)
         zeroSeconds = raw.filter { $0.kind == .zeros }.reduce(0) { $0 + $1.duration }
@@ -64,12 +73,15 @@ public struct SessionReport: Sendable {
             if entry.kind == .screenLocked, lockedAt == nil { lockedAt = entry.t }
             if entry.kind == .screenUnlocked, let from = lockedAt { locked += entry.t - from; lockedAt = nil }
         }
-        if let lockedAt { locked += max(0, end - lockedAt) }
+        if let lockedAt { locked += max(0, (lastSignOfLife ?? end) - lockedAt) }
         lockedSeconds = locked
     }
 
     /// An .m4a that was never closed can't be played, so everything in it counts as lost.
     private static func addingLostSegment(to raw: [RawGap], entries: [LogEntry], end: Double) -> [RawGap] {
+        guard entries.contains(where: { $0.kind == .segmentOpened }) else {
+            return [RawGap(start: 0, end: end, kind: .missing)]
+        }
         guard let opened = entries.last(where: { $0.kind == .segmentOpened }),
               !entries.contains(where: { $0.kind == .segmentClosed && $0.detail == opened.detail }) else {
             // Nothing was open: the app died while it was already paused.
@@ -101,6 +113,10 @@ public struct SessionReport: Sendable {
         let hours = (last.t - first.t) / 3600
         guard changes.count == 1 else {
             return (nil, "The reported level never changed, so the session was too short to measure battery use.")
+        }
+        // One step says how much, but not how fast, unless there was plenty of time around it.
+        guard hours >= 1 else {
+            return (nil, "The session was too short to measure battery use.")
         }
         let drop = first.level - last.level
         return (BatteryUse(percentPerHour: drop / hours, uncertainty: abs(drop) / hours, hours: hours),

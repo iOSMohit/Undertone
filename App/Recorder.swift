@@ -4,22 +4,13 @@ import RecorderCore
 import UIKit
 import UserNotifications
 
-/// Runs one recording session at a time and brings it back after interruptions.
+/// Runs one recording session at a time and carries out what `RecoveryPolicy` decides.
 ///
 /// All state below is only touched on `queue`. Audio notifications arrive on other threads, and
 /// tearing down an AVAudioEngine from inside its own notification can deadlock, so every handler
 /// hops to `queue` first.
 final class Recorder: NSObject, @unchecked Sendable {
-    enum State: Equatable {
-        case idle
-        case recording
-        /// Something else has the microphone.
-        case interrupted
-        /// Trying to get the microphone back.
-        case resuming
-        /// iOS refused every attempt. Opening the app tries again.
-        case needsUser
-    }
+    typealias State = RecoveryPolicy.State
 
     struct Snapshot {
         var state: State = .idle
@@ -28,26 +19,35 @@ final class Recorder: NSObject, @unchecked Sendable {
         var gapSeconds = 0.0
         var input = ""
         var startedAt: Date?
+        /// How long there has been no audio, if that's happening right now.
+        var ongoingGap = 0.0
+        /// Why the last session stopped by itself.
+        var failure: String?
     }
 
     enum StartError: LocalizedError {
-        case microphoneDenied, noInput
+        case microphoneDenied, noInput, storageFull
         var errorDescription: String? {
             switch self {
             case .microphoneDenied: "Allow microphone access in Settings to record."
             case .noInput: "No microphone is available right now."
+            case .storageFull: "Free up at least 500 MB of storage to record."
             }
         }
     }
 
-    private static let retryDelays: [Double] = [0.3, 1, 2, 4, 8, 15]
+    /// Enough for a long recording, and for iOS to keep working normally.
+    private static let minimumFreeSpace: Int64 = 500_000_000
     private static let pausedNotification = "paused"
+    private static let failedNotification = "failed"
 
     private let queue = DispatchQueue(label: "recorder")
     private let session = AVAudioSession.sharedInstance()
     private let calls = CXCallObserver()
 
-    private var state = State.idle
+    private var policy = RecoveryPolicy()
+    private var state: State { policy.state }
+    private var failure: String?
     private var engine: AVAudioEngine?
     private var writer: SegmentWriter?
     private var journal: Journal?
@@ -57,12 +57,7 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     private var timer: DispatchSourceTimer?
     private var lastSample = 0.0
-    private var engineStartedAt = 0.0
     private var rebuildPending = false
-    private var restartBackoff = 0.0
-    private var nextRestartAllowed = 0.0
-    /// Changes whenever the state does, so a retry that was already scheduled knows it is stale.
-    private var attempt = 0
     private var activeCalls: Set<UUID> = []
     private var input = "none"
     private var promptStyle = AVAudioSession.PromptStyle.normal
@@ -70,6 +65,8 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     override init() {
         super.init()
+        // If the app was killed while paused, its alert is still repeating.
+        cancelAlerts()
         calls.setDelegate(self, queue: queue)
         observe()
     }
@@ -77,9 +74,11 @@ final class Recorder: NSObject, @unchecked Sendable {
     var snapshot: Snapshot {
         queue.sync {
             let status = writer?.status
+            let ongoing = status?.ongoingGap ?? 0
             return Snapshot(state: state, elapsed: state == .idle ? 0 : Clock.now() - origin,
-                            gapCount: status?.gapCount ?? 0, gapSeconds: status?.gapSeconds ?? 0,
-                            input: input, startedAt: startedAt)
+                            gapCount: (status?.gapCount ?? 0) + (ongoing > 0 ? 1 : 0),
+                            gapSeconds: (status?.gapSeconds ?? 0) + ongoing,
+                            input: input, startedAt: startedAt, ongoingGap: ongoing, failure: failure)
         }
     }
 
@@ -99,26 +98,29 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     func stop() {
-        queue.async { [self] in
-            guard state != .idle else { return }
-            takeSample()
-            setState(.idle)
-            timer?.cancel()
-            timer = nil
-            tearDownEngine()
-            writer?.finish()
-            log(.sessionStopped)
-            writer = nil
-            journal = nil
-            cancelPausedNotification()
-            endBackgroundTask()
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        queue.async { self.end(failure: nil) }
+    }
+
+    private func end(failure: String?) {
+        guard state != .idle else { return }
+        takeSample()
+        send(.stopped)
+        timer?.cancel()
+        timer = nil
+        tearDownEngine()
+        writer?.finish()
+        log(.sessionStopped, failure)
+        writer = nil
+        journal = nil
+        self.failure = failure
+        endBackgroundTask()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func begin(useBluetoothMic: Bool, device: String) throws {
         guard state == .idle else { return }
         self.useBluetoothMic = useBluetoothMic
+        try checkFreeSpace()
         defer { if state == .idle { try? session.setActive(false) } }
         try configureSession()
         try session.setActive(true)
@@ -127,7 +129,8 @@ final class Recorder: NSObject, @unchecked Sendable {
         origin = Clock.now()
         startedAt = Date()
         journal = try Journal(url: folder.log)
-        log(.sessionStarted, "\(device), Bluetooth microphone \(useBluetoothMic ? "on" : "off")")
+        append(LogEntry(t: 0, kind: .sessionStarted,
+                        detail: "\(device), Bluetooth microphone \(useBluetoothMic ? "on" : "off")", date: startedAt))
         let origin = origin, journal = journal
         writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }) { kind, detail, gap, seconds in
             journal?.append(LogEntry(t: Clock.now() - origin, kind: kind, detail: detail, gap: gap, seconds: seconds))
@@ -135,8 +138,8 @@ final class Recorder: NSObject, @unchecked Sendable {
         input = currentInput()
         promptStyle = session.promptStyle
         activeCalls = []
-        restartBackoff = 0
-        nextRestartAllowed = 0
+        failure = nil
+        cancelAlerts()
         do {
             try startEngine()
         } catch {
@@ -145,8 +148,14 @@ final class Recorder: NSObject, @unchecked Sendable {
             try? FileManager.default.removeItem(at: folder.url)
             throw error
         }
-        setState(.recording)
+        send(.started)
         startTimer()
+    }
+
+    private func checkFreeSpace() throws {
+        let values = try? URL.documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let free = values?.volumeAvailableCapacityForImportantUsage else { return }
+        if free < Self.minimumFreeSpace { throw StartError.storageFull }
     }
 
     private func configureSession() throws {
@@ -183,7 +192,6 @@ final class Recorder: NSObject, @unchecked Sendable {
             throw error
         }
         self.engine = engine
-        engineStartedAt = Clock.now()
         log(.engineStarted, "\(currentInput()) \(Int(format.sampleRate)) Hz")
     }
 
@@ -196,27 +204,52 @@ final class Recorder: NSObject, @unchecked Sendable {
         writer?.closeSegment()
     }
 
-    private func rebuildEngine() {
-        guard state == .recording else { return }
+    private func startEngine(activating: Bool) {
         do {
+            if activating {
+                try configureSession()
+                try session.setActive(true)
+            }
             try startEngine()
         } catch {
             log(.engineStartFailed, SegmentWriter.describe(error))
-            tearDownEngine()
-            resume(after: 0)
+            send(.engineFailed)
+            return
         }
+        send(.engineStarted)
     }
 
-    // MARK: Interruptions
+    // MARK: Recovery
+
+    /// Every disruption goes through here. `RecoveryPolicy` decides, and this carries it out.
+    private func send(_ event: RecoveryPolicy.Event) {
+        for action in policy.handle(event, at: Clock.now()) {
+            switch action {
+            case .stopEngine: tearDownEngine()
+            case .restartEngine: startEngine(activating: false)
+            case .activateAndStartEngine: startEngine(activating: true)
+            case .retry(let delay, let number):
+                queue.asyncAfter(deadline: .now() + delay) { [self] in send(.retryDue(number)) }
+            case .scheduleAlert: scheduleAlert()
+            case .alertNow: alertNow("Recording is paused", Self.pausedAdvice)
+            case .cancelAlerts: cancelAlerts()
+            case .logWatchdog(let problem): log(.watchdogFired, problem)
+            case .stopBecauseSavingFails:
+                end(failure: "Recording stopped because it couldn't be saved. Your iPhone's storage may be full.")
+                alertNow("Recording stopped", "It couldn't be saved. Your iPhone's storage may be full.")
+            }
+        }
+        // Ask iOS for time to recover, and give it back once there is nothing left to try.
+        switch state {
+        case .interrupted, .resuming: beginBackgroundTask()
+        case .idle, .recording, .needsUser: endBackgroundTask()
+        }
+    }
 
     private func interruptionBegan(_ reason: String) {
         guard state != .idle, state != .interrupted else { return }
         log(.interruptionBegan, reason)
-        beginBackgroundTask()
-        setState(.interrupted)
-        tearDownEngine()
-        // Scheduled now because the app may be suspended for the rest of the interruption.
-        notifyPaused(after: 300)
+        send(.interruptionBegan)
         notePromptStyle()
         queue.asyncAfter(deadline: .now() + 1) { [self] in notePromptStyle() }
     }
@@ -226,40 +259,11 @@ final class Recorder: NSObject, @unchecked Sendable {
         log(.interruptionEnded, recommendation)
         notePromptStyle()
         // The recommendation is about playback. The user asked for a recording, so always try.
-        if state != .recording { resume(after: 0) }
+        send(.interruptionEnded)
     }
 
-    private func resume(after failures: Int) {
-        beginBackgroundTask()
-        setState(.resuming)
-        let current = attempt
-        queue.asyncAfter(deadline: .now() + Self.retryDelays[failures]) { [self] in
-            guard attempt == current, state == .resuming else { return }
-            do {
-                try configureSession()
-                try session.setActive(true)
-                try startEngine()
-                setState(.recording)
-                cancelPausedNotification()
-                endBackgroundTask()
-            } catch {
-                log(.engineStartFailed, SegmentWriter.describe(error))
-                tearDownEngine()
-                if failures + 1 < Self.retryDelays.count {
-                    resume(after: failures + 1)
-                } else {
-                    setState(.needsUser)
-                    notifyPaused(after: 1)
-                    endBackgroundTask()
-                }
-            }
-        }
-    }
-
-    private func setState(_ new: State) {
-        state = new
-        attempt += 1
-    }
+    /// Asked for each time, not counted from events, because one can be missed while suspended.
+    private var isCallActive: Bool { calls.calls.contains { !$0.hasEnded } }
 
     // MARK: Watchdog and sampling
 
@@ -275,26 +279,9 @@ final class Recorder: NSObject, @unchecked Sendable {
     private func tick() {
         let now = Clock.now()
         if now - lastSample >= 60 { takeSample() }
-        guard state == .recording, let status = writer?.status else { return }
-
-        let quiet = now - max(status.lastArrival ?? 0, engineStartedAt)
-        let problem: String? = if quiet > 3 {
-            String(format: "no buffers for %.0f s", quiet)
-        } else if status.zeroRun > 10 {
-            String(format: "only zeros for %.0f s", status.zeroRun)
-        } else {
-            nil
-        }
-        guard let problem else {
-            restartBackoff = 0
-            return
-        }
-        // If a restart doesn't help, wait longer each time instead of draining the battery.
-        guard now >= nextRestartAllowed else { return }
-        restartBackoff = min(max(10, restartBackoff * 2), 600)
-        nextRestartAllowed = now + restartBackoff
-        log(.watchdogFired, problem)
-        rebuildEngine()
+        guard let status = writer?.status else { return }
+        send(.checked(.init(lastBuffer: status.lastArrival, lastRealAudio: status.lastRealAudio, zeroRun: status.zeroRun,
+                            failedSaves: max(status.failedSaves, journal?.failedWrites ?? 0))))
     }
 
     private func takeSample() {
@@ -376,22 +363,21 @@ final class Recorder: NSObject, @unchecked Sendable {
             recorder.rebuildPending = true
             recorder.queue.asyncAfter(deadline: .now() + 0.2) {
                 recorder.rebuildPending = false
-                if recorder.engine?.isRunning != true { recorder.rebuildEngine() }
+                if recorder.engine?.isRunning != true { recorder.send(.engineStopped) }
             }
         }
 
         on(AVAudioSession.mediaServicesWereResetNotification) { recorder, _ in
             guard recorder.state != .idle else { return }
             recorder.log(.mediaServicesReset)
-            recorder.tearDownEngine()
-            recorder.resume(after: 0)
+            recorder.send(.audioSystemReset)
         }
 
         on(UIApplication.didBecomeActiveNotification) { recorder, _ in
             guard recorder.state != .idle else { return }
             recorder.log(.appForeground)
             // The last resort: iOS lets an app start recording again once it's on screen.
-            if recorder.state != .recording { recorder.resume(after: 0) }
+            recorder.send(.appOpened(callActive: recorder.isCallActive))
         }
         on(UIApplication.didEnterBackgroundNotification) { recorder, _ in recorder.log(.appBackground) }
         // Only sent on phones with a passcode.
@@ -435,20 +421,31 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     // MARK: Telling the user, and time to do it
 
-    private func notifyPaused(after seconds: Double) {
-        let content = UNMutableNotificationContent()
-        content.title = "Recording is paused"
-        content.body = "Open the app to continue recording."
-        content.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(
-            identifier: Self.pausedNotification, content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false)))
+    private static let pausedAdvice = "Open the app to continue. If you're on a call, wait until it ends."
+
+    /// Repeats every five minutes until audio is back. It replaces itself, so alerts don't pile up.
+    private func scheduleAlert() {
+        notify(Self.pausedNotification, "Recording is paused", Self.pausedAdvice, after: 300, repeats: true)
     }
 
-    private func cancelPausedNotification() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [Self.pausedNotification])
-        center.removeDeliveredNotifications(withIdentifiers: [Self.pausedNotification])
+    private func alertNow(_ title: String, _ body: String) {
+        notify(Self.failedNotification, title, body, after: 1, repeats: false)
+    }
+
+    private func notify(_ id: String, _ title: String, _ body: String, after seconds: Double, repeats: Bool) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(
+            identifier: id, content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: repeats)))
+    }
+
+    private func cancelAlerts() {
+        let center = UNUserNotificationCenter.current(), ids = [Self.pausedNotification, Self.failedNotification]
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
     private func beginBackgroundTask() {
@@ -473,8 +470,7 @@ extension Recorder: CXCallObserverDelegate {
         if call.hasEnded {
             guard activeCalls.remove(call.uuid) != nil else { return }
             log(.callEnded)
-            // The end of an interruption isn't always announced, so don't rely on it.
-            if activeCalls.isEmpty, state == .interrupted { resume(after: 0) }
+            send(.callEnded(anotherCallActive: isCallActive))
         } else if activeCalls.insert(call.uuid).inserted {
             log(.callStarted, call.isOutgoing ? "outgoing" : "incoming")
         }

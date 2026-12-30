@@ -49,9 +49,15 @@ struct RecordView: View {
     private func status(_ now: Recorder.Snapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title(now.state)).font(.headline)
+            if let failure = now.failure, now.state == .idle {
+                Text(failure).foregroundStyle(.red)
+            }
             if now.state != .idle {
                 Text(SessionReport.clock(now.elapsed)).font(.largeTitle.monospacedDigit())
                 Text("\(now.gapCount) gaps, \(now.gapSeconds, specifier: "%.1f") s lost")
+                if now.ongoingGap > 0 {
+                    Text("No audio for \(now.ongoingGap, specifier: "%.0f") s").foregroundStyle(.red)
+                }
                 Text("Input: \(now.input)").foregroundStyle(.secondary)
             }
         }

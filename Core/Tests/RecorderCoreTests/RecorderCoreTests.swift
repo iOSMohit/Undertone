@@ -55,6 +55,28 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         #expect(gaps.count == 1 && gaps[0].kind == .missing)
         #expect(abs(gaps[0].duration - 60) < 0.001)
     }
+
+    @Test func noAudioAtAllIsAGap() {
+        var d = GapDetector()
+        #expect(d.finish(at: 60) == [RawGap(start: 0, end: 60, kind: .missing)])
+    }
+
+    @Test func onlyASlowStartIsAGap() {
+        var normal = GapDetector(), slow = GapDetector()
+        #expect(normal.ingest(start: 0.08, duration: 0.4, isAllZero: false).isEmpty)
+        #expect(slow.ingest(start: 5, duration: 0.4, isAllZero: false) == [RawGap(start: 0, end: 5, kind: .missing)])
+    }
+
+    @Test func showsAGapWhileItIsHappening() {
+        var d = GapDetector()
+        #expect(d.ongoingGap(at: 1) == 0)
+        #expect(d.ongoingGap(at: 5) == 5)
+        _ = feed(&d, from: 0, to: 10)
+        #expect(d.ongoingGap(at: 10.5) == 0)
+        #expect(abs(d.ongoingGap(at: 30) - 20) < 0.001)
+        _ = feed(&d, from: 10, to: 14, zero: true)
+        #expect(abs(d.ongoingGap(at: 14) - 4) < 0.001)
+    }
 }
 
 @Suite struct CauseTests {
@@ -176,5 +198,49 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         let r = SessionReport(entries: entries)
         #expect(r.endedUnexpectedly && r.captured == 300 && r.lost == 120)
         #expect(r.gaps.map(\.cause) == [.appTerminated])
+    }
+
+    @Test func aKilledSessionEndsWhenItIsNoticed() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let started = Date(timeIntervalSince1970: 1_800_000_000)
+        do {
+            let journal = try Journal(url: url)
+            for e in [LogEntry(t: 0, kind: .sessionStarted, date: started), LogEntry(t: 0, kind: .firstBuffer, seconds: 0),
+                      LogEntry(t: 0, kind: .segmentOpened, detail: "1"), LogEntry(t: 10, kind: .screenLocked),
+                      LogEntry(t: 3599, kind: .callStarted), LogEntry(t: 3600, kind: .interruptionBegan),
+                      LogEntry(t: 3600, kind: .segmentClosed, detail: "1", seconds: 3600),
+                      sample(3630, battery: 0.5)] { journal.append(e) }
+        }
+        Journal.recoverIfNeeded(url, now: started.addingTimeInterval(8 * 3600))
+        let r = SessionReport(entries: Journal.read(url))
+        #expect(r.elapsed == 8 * 3600 && r.captured == 3600)
+        #expect(r.gaps.map(\.cause) == [.appTerminated])
+        #expect(r.lastSignOfLife == 3630 && r.lockedSeconds == 3620)
+        #expect(r.markdown.contains("last running at 1:00:30, and was opened again at 8:00:00"))
+    }
+
+    @Test func aSessionWithNoAudioIsAllGap() {
+        // As logged now, and as logged before the detector counted this.
+        for gap in [[LogEntry(t: 28800, kind: .gap, gap: RawGap(start: 0, end: 28800, kind: .missing))], []] {
+            let r = SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted),
+                LogEntry(t: 5, kind: .watchdogFired, detail: "no buffers for 5 s")] + gap + [LogEntry(t: 28800, kind: .sessionStopped)])
+            #expect(r.elapsed == 28800 && r.captured == 0)
+            #expect(r.gaps.map(\.cause) == [.engineStalled])
+        }
+    }
+
+    @Test func aLateStartIsCounted() {
+        let r = SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted), LogEntry(t: 60, kind: .firstBuffer, seconds: 60),
+            LogEntry(t: 60, kind: .segmentOpened, detail: "1"),
+            LogEntry(t: 60, kind: .gap, gap: RawGap(start: 0, end: 60, kind: .missing)),
+            LogEntry(t: 100, kind: .segmentClosed, detail: "1", seconds: 40), LogEntry(t: 100, kind: .sessionStopped)])
+        #expect(r.elapsed == 100 && r.captured == 40 && r.unaccounted == 0)
+    }
+
+    @Test func oneBatteryStepInAShortSessionIsNotARate() {
+        // From a real 96-second session, which was reported as 186% an hour.
+        let r = SessionReport(entries: [sample(0, battery: 0.5), sample(61, battery: 0.45), sample(97, battery: 0.45)])
+        #expect(r.battery == nil && r.batteryNote != nil)
     }
 }

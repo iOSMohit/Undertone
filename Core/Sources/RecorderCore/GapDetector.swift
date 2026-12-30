@@ -7,6 +7,8 @@ public struct GapDetector: Sendable {
     public let missingTolerance: Double
     /// Shorter runs of zeros are normal when the microphone starts.
     public let zeroRunMinimum: Double
+    /// The microphone always takes a moment to start. Longer than this counts as a gap.
+    public static let startupTolerance = 1.0
 
     public private(set) var firstBufferStart: Double?
     public private(set) var lastBufferEnd: Double?
@@ -23,13 +25,25 @@ public struct GapDetector: Sendable {
         return lastBufferEnd - zeroRunStart
     }
 
+    /// How long the audio has been missing or silent right now, or 0 if it's fine. Times are
+    /// seconds since the session started.
+    public func ongoingGap(at now: Double) -> Double {
+        let since = zeroRunStart ?? lastBufferEnd ?? 0
+        // Buffers cover 0.4 s and arrive a little late, so a short wait is normal.
+        let missing = now - (lastBufferEnd ?? 0) > 1.5
+        return missing || currentZeroRun >= zeroRunMinimum ? now - since : 0
+    }
+
     public mutating func ingest(start: Double, duration: Double, isAllZero: Bool) -> [RawGap] {
         var gaps: [RawGap] = []
         if let lastBufferEnd, start - lastBufferEnd > missingTolerance {
             if let zeros = closeZeroRun(at: lastBufferEnd) { gaps.append(zeros) }
             gaps.append(RawGap(start: lastBufferEnd, end: start, kind: .missing))
         }
-        if firstBufferStart == nil { firstBufferStart = start }
+        if firstBufferStart == nil {
+            firstBufferStart = start
+            if start > Self.startupTolerance { gaps.append(RawGap(start: 0, end: start, kind: .missing)) }
+        }
 
         if isAllZero {
             if zeroRunStart == nil { zeroRunStart = max(start, lastBufferEnd ?? start) }
@@ -42,7 +56,10 @@ public struct GapDetector: Sendable {
 
     /// Call when the session ends, so a gap that was still open is counted.
     public mutating func finish(at end: Double) -> [RawGap] {
-        guard let last = lastBufferEnd else { return [] }
+        guard let last = lastBufferEnd else {
+            // Nothing was ever recorded.
+            return end > Self.startupTolerance ? [RawGap(start: 0, end: end, kind: .missing)] : []
+        }
         var gaps: [RawGap] = []
         if let zeros = closeZeroRun(at: last) { gaps.append(zeros) }
         // The last buffer is always a little behind the moment the user taps Stop.

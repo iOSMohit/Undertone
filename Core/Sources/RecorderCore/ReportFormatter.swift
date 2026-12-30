@@ -11,7 +11,13 @@ extension SessionReport {
         if let startedAt { out += " \(ISO8601DateFormatter().string(from: startedAt))" }
         out += "\n\n"
         if let device { out += "\(device)\n\n" }
-        if endedUnexpectedly { out += "**The app was terminated during this session.**\n\n" }
+        if endedUnexpectedly {
+            out += "**The app was terminated during this session.**"
+            if let lastSignOfLife, elapsed > lastSignOfLife {
+                out += " It was last running at \(Self.clock(lastSignOfLife)), and was opened again at \(Self.clock(elapsed)). The time between counts as lost."
+            }
+            out += "\n\n"
+        }
 
         let share = elapsed > 0 ? captured / elapsed * 100 : 0
         out += "| Measure | Result |\n|---|---|\n"

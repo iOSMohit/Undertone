@@ -28,17 +28,21 @@ public struct LogEntry: Codable, Equatable, Sendable {
     public var detail: String?
     public var gap: RawGap?
     public var sample: Sample?
-    /// Length of audio in a closed segment, in seconds.
+    /// Length of audio in a closed segment, or when the first buffer was captured, in seconds.
     public var seconds: Double?
+    /// Time of day, on `sessionStarted` and `sessionRecovered`. A session that was cut short can
+    /// only be measured by this, because `t` starts again when the phone restarts.
+    public var date: Date?
 
     public init(t: Double, kind: Kind, detail: String? = nil, gap: RawGap? = nil,
-                sample: Sample? = nil, seconds: Double? = nil) {
+                sample: Sample? = nil, seconds: Double? = nil, date: Date? = nil) {
         self.t = t
         self.kind = kind
         self.detail = detail
         self.gap = gap
         self.sample = sample
         self.seconds = seconds
+        self.date = date
     }
 }
 

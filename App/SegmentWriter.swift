@@ -21,7 +21,9 @@ final class SegmentWriter: @unchecked Sendable {
     private var lastArrival: Double?
     private var gapCount = 0
     private var gapSeconds = 0.0
-    private var writeFailing = false
+    /// In a row.
+    private var failedSaves = 0
+    private var lastRealAudio: Double?
     private var finished = false
 
     init(folder: URL, toSessionTime: @escaping (Double) -> Double,
@@ -36,12 +38,16 @@ final class SegmentWriter: @unchecked Sendable {
         var zeroRun: Double
         var gapCount: Int
         var gapSeconds: Double
+        var lastRealAudio: Double?
+        var failedSaves: Int
+        var ongoingGap: Double
     }
 
     var status: Status {
         lock.withLock {
             Status(lastArrival: lastArrival, zeroRun: detector.currentZeroRun,
-                   gapCount: gapCount, gapSeconds: gapSeconds)
+                   gapCount: gapCount, gapSeconds: gapSeconds, lastRealAudio: lastRealAudio,
+                   failedSaves: failedSaves, ongoingGap: detector.ongoingGap(at: toSessionTime(Clock.now())))
         }
     }
 
@@ -58,16 +64,18 @@ final class SegmentWriter: @unchecked Sendable {
 
         do {
             try write(buffer)
-            writeFailing = false
+            failedSaves = 0
         } catch {
             // Not passed to the detector, so audio that didn't reach the disk shows up as a gap.
             closeFile()
-            if !writeFailing { log(.writeFailed, Self.describe(error), nil, nil) }
-            writeFailing = true
+            failedSaves += 1
+            if failedSaves == 1 { log(.writeFailed, Self.describe(error), nil, nil) }
             return
         }
-        if detector.firstBufferStart == nil { log(.firstBuffer, nil, nil, nil) }
-        record(detector.ingest(start: toSessionTime(start), duration: duration, isAllZero: Self.isAllZero(buffer)))
+        let isAllZero = Self.isAllZero(buffer)
+        if !isAllZero { lastRealAudio = arrival }
+        if detector.firstBufferStart == nil { log(.firstBuffer, nil, nil, toSessionTime(start)) }
+        record(detector.ingest(start: toSessionTime(start), duration: duration, isAllZero: isAllZero))
     }
 
     /// Called whenever the engine goes down, so the file is safe on disk during a long phone call.
