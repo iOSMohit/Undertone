@@ -11,7 +11,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		A10000000000000000000005 /* LockedRecorder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LockedRecorder.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000005 /* Undertone.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Undertone.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -45,7 +45,7 @@
 		A10000000000000000000003 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				A10000000000000000000005 /* LockedRecorder.app */,
+				A10000000000000000000005 /* Undertone.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -53,7 +53,7 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		A10000000000000000000004 /* LockedRecorder */ = {
+		A10000000000000000000004 /* Undertone */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A1000000000000000000000D;
 			buildPhases = (
@@ -68,12 +68,12 @@
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000006 /* App */,
 			);
-			name = LockedRecorder;
+			name = Undertone;
 			packageProductDependencies = (
 				A10000000000000000000011 /* RecorderCore */,
 			);
-			productName = LockedRecorder;
-			productReference = A10000000000000000000005 /* LockedRecorder.app */;
+			productName = Undertone;
+			productReference = A10000000000000000000005 /* Undertone.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -102,7 +102,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				A10000000000000000000004 /* LockedRecorder */,
+				A10000000000000000000004 /* Undertone */,
 			);
 		};
 /* End PBXProject section */
@@ -171,14 +171,14 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "App-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = "Locked Recorder";
+				INFOPLIST_KEY_CFBundleDisplayName = "Undertone";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The app records audio, including while the screen is locked.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.iosmohit.LockedRecorder;
+				PRODUCT_BUNDLE_IDENTIFIER = com.iosmohit.Undertone;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -193,14 +193,14 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "App-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = "Locked Recorder";
+				INFOPLIST_KEY_CFBundleDisplayName = "Undertone";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "The app records audio, including while the screen is locked.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.iosmohit.LockedRecorder;
+				PRODUCT_BUNDLE_IDENTIFIER = com.iosmohit.Undertone;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TARGETED_DEVICE_FAMILY = 1;
 			};

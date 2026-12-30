@@ -36,7 +36,7 @@ struct RecordView: View {
                 .onChange(of: now.state == .idle) { reload(now) }
                 .onAppear { reload(now) }
             }
-            .navigationTitle("Locked Recorder")
+            .navigationTitle("Undertone")
             .navigationDestination(for: SessionFolder.self) { ReportView(folder: $0) }
             .alert("Couldn't start recording", isPresented: .constant(error != nil)) {
                 Button("OK") { error = nil }

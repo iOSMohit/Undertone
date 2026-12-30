@@ -25,9 +25,9 @@ jobs:
       - name: Build for iPhone
         run: |
           set -o pipefail
-          xcodebuild build -project LockedRecorder.xcodeproj -scheme LockedRecorder \
+          xcodebuild build -project Undertone.xcodeproj -scheme Undertone \
             -destination 'generic/platform=iOS' -configuration Release \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO | grep -E 'error|warning:|BUILD'
       - name: Check the built Info.plist
         run: |
-          plutil -p build/Build/Products/Release-iphoneos/LockedRecorder.app/Info.plist | grep -A2 -E 'UIBackgroundModes|NSMicrophone|UIFileSharing|MinimumOS'
+          plutil -p build/Build/Products/Release-iphoneos/Undertone.app/Info.plist | grep -A2 -E 'UIBackgroundModes|NSMicrophone|UIFileSharing|MinimumOS'

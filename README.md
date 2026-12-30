@@ -1,4 +1,4 @@
-# Locked Recorder
+# Undertone
 
 An iPhone app that records for hours with the screen locked. It recovers from phone calls, Siri and AirPods connecting or disconnecting, and it measures what that costs: battery per hour, memory over time, and every gap in the recording with its cause.
 
@@ -67,7 +67,7 @@ Found during testing:
 
 ## Run it
 
-1. Open `LockedRecorder.xcodeproj` and choose your team under Signing & Capabilities. Change the bundle identifier if Xcode says it is taken.
+1. Open `Undertone.xcodeproj` and choose your team under Signing & Capabilities. Change the bundle identifier if Xcode says it is taken.
 2. Run it on your iPhone, then press Stop in Xcode and open the app from the Home Screen. A connected debugger changes the measurements.
 3. Allow the microphone and notifications, tap **Start recording** and lock the phone.
 

@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct LockedRecorderApp: App {
+struct UndertoneApp: App {
     private let recorder: Recorder
 
     init() {
