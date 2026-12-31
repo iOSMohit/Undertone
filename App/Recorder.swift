@@ -2,14 +2,13 @@ import AVFAudio
 import CallKit
 import RecorderCore
 import UIKit
-import UserNotifications
 import os
 
 /// Runs one recording session at a time and carries out what `RecoveryPolicy` decides.
 ///
-/// All state below is only touched on `queue`, except what has its own lock. Audio notifications arrive on other threads, and
-/// tearing down an AVAudioEngine from inside its own notification can deadlock, so every handler
-/// hops to `queue` first.
+/// All state below is only touched on `queue`, except `published`. Audio notifications arrive on other
+/// threads, and tearing down an AVAudioEngine from inside its own notification can deadlock, so every
+/// handler hops to `queue` first.
 final class Recorder: NSObject, @unchecked Sendable {
     typealias State = RecoveryPolicy.State
 
@@ -41,12 +40,16 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     /// Enough for a long recording, and for iOS to keep working normally.
     private static let minimumFreeSpace: Int64 = 500_000_000
-    private static let pausedNotification = "paused"
-    private static let failedNotification = "failed"
 
     private let queue = DispatchQueue(label: "recorder")
     private let session = AVAudioSession.sharedInstance()
     private let calls = CXCallObserver()
+    private let backgroundTime = BackgroundTime()
+    /// First used in `init`, before any other thread can reach it.
+    private lazy var alerts = UserAlerts { [weak self] problem in
+        guard let self else { return }
+        self.queue.async { self.log(.alertFailed, problem) }
+    }
 
     private var policy = RecoveryPolicy()
     private var state: State { policy.state }
@@ -63,10 +66,6 @@ final class Recorder: NSObject, @unchecked Sendable {
     private var promptStyle = AVAudioSession.PromptStyle.normal
     /// What the screen reads. It never waits for `queue`, which iOS can hold up while audio starts.
     private let published = OSAllocatedUnfairLock<Published>(uncheckedState: Published())
-    /// Has its own lock because iOS takes the time back on the main thread, and expects an answer
-    /// within about a second.
-    private let backgroundLock = NSLock()
-    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
     private struct ActiveSession {
         let id: SessionFolder.ID
@@ -87,7 +86,7 @@ final class Recorder: NSObject, @unchecked Sendable {
     override init() {
         super.init()
         // If the app was killed while paused, its alert is still repeating.
-        cancelAlerts()
+        alerts.cancelAll()
         calls.setDelegate(self, queue: queue)
         observe()
     }
@@ -117,23 +116,14 @@ final class Recorder: NSObject, @unchecked Sendable {
     @MainActor
     func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw StartError.microphoneDenied }
-        let alertProblem = await Self.requestAlerts()
+        // Recording works without alerts, so a refusal is only logged.
+        let alertProblem = await UserAlerts.requestPermission()
         UIDevice.current.isBatteryMonitoringEnabled = true
-        let device = "\(Self.modelIdentifier), iOS \(UIDevice.current.systemVersion)"
+        let device = DeviceReadings.deviceName
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             queue.async {
                 done.resume(with: Result { try self.begin(device: device, alertProblem: alertProblem) })
             }
-        }
-    }
-
-    /// Recording works without alerts, so a refusal is only logged. Returns nil if they're allowed.
-    private static func requestAlerts() async -> String? {
-        do {
-            let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-            return allowed ? nil : "notifications aren't allowed"
-        } catch {
-            return error.logDescription
         }
     }
 
@@ -168,7 +158,7 @@ final class Recorder: NSObject, @unchecked Sendable {
         promptStyle = session.promptStyle
         activeCalls = []
         failure = nil
-        cancelAlerts()
+        alerts.cancelAll()
         do {
             let origin = SystemClock.now(), journal = try Journal(url: folder.log)
             journal.append(LogEntry(t: 0, kind: .sessionStarted, detail: device, date: Date()))
@@ -271,15 +261,18 @@ final class Recorder: NSObject, @unchecked Sendable {
             case .activateAndStartEngine: startEngine(activating: true)
             case .retry(let delay, let number):
                 queue.asyncAfter(deadline: .now() + delay) { [self] in send(.retryDue(number)) }
-            case .scheduleAlert: scheduleAlert()
-            case .alertNow: alertNow("Recording is paused", Self.pausedAdvice)
-            case .cancelAlerts: cancelAlerts()
+            case .scheduleAlert: alerts.scheduleRepeatingPaused()
+            case .alertNow: alerts.showPaused()
+            case .cancelAlerts: alerts.cancelAll()
             case .logWatchdog(let problem): log(.watchdogFired, problem)
             case .stopBecauseSavingFails:
                 end(failure: "Recording stopped because it couldn't be saved. Your iPhone's storage may be full.")
-                alertNow("Recording stopped", "It couldn't be saved. Your iPhone's storage may be full.")
-            case .beginBackgroundTime: beginBackgroundTask()
-            case .endBackgroundTime: endBackgroundTask()
+                alerts.showStoppedBecauseSavingFailed()
+            case .beginBackgroundTime:
+                backgroundTime.begin { [active] in
+                    if let active { active.journal.append(LogEntry(t: active.elapsed, kind: .backgroundTimeExpired)) }
+                }
+            case .endBackgroundTime: backgroundTime.end()
             }
         }
     }
@@ -325,37 +318,9 @@ final class Recorder: NSObject, @unchecked Sendable {
     private func takeSample() {
         guard let active else { return }
         lastSample = SystemClock.now()
-        let device = UIDevice.current
-        let level = device.batteryLevel
-        let thermal = switch ProcessInfo.processInfo.thermalState {
-        case .nominal: "nominal"
-        case .fair: "fair"
-        case .serious: "serious"
-        case .critical: "critical"
-        @unknown default: "unknown"
-        }
-        active.journal.append(.sample(Sample(
-            battery: level < 0 ? nil : (Double(level) * 100).rounded() / 100,
-            charging: device.batteryState == .charging || device.batteryState == .full,
-            memoryBytes: Self.memoryFootprint(), thermal: thermal, input: currentInput(), recording: state == .recording), at: active.elapsed))
+        let sample = DeviceReadings.sample(input: currentInput(), recording: state == .recording)
+        active.journal.append(.sample(sample, at: active.elapsed))
     }
-
-    private static func memoryFootprint() -> UInt64 {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
-            }
-        }
-        return result == KERN_SUCCESS ? info.phys_footprint : 0
-    }
-
-    private static let modelIdentifier: String = {
-        var system = utsname()
-        uname(&system)
-        return withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-    }()
 
     // MARK: Observing the system
 
@@ -445,57 +410,6 @@ final class Recorder: NSObject, @unchecked Sendable {
     private func log(_ kind: LogEntry.Kind, _ detail: String? = nil) {
         guard let active else { return }
         active.journal.append(LogEntry(t: active.elapsed, kind: kind, detail: detail))
-    }
-
-    // MARK: Telling the user, and time to do it
-
-    private static let pausedAdvice = "Open the app to continue. If you're on a call, wait until it ends."
-
-    /// Repeats every five minutes until audio is back. It replaces itself, so alerts don't pile up.
-    private func scheduleAlert() {
-        notify(Self.pausedNotification, "Recording is paused", Self.pausedAdvice, after: 300, repeats: true)
-    }
-
-    private func alertNow(_ title: String, _ body: String) {
-        notify(Self.failedNotification, title, body, after: 1, repeats: false)
-    }
-
-    private func notify(_ id: String, _ title: String, _ body: String, after seconds: Double, repeats: Bool) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(
-            identifier: id, content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: repeats))) { [weak self] error in
-            guard let self, let problem = error?.logDescription else { return }
-            self.queue.async { self.log(.alertFailed, problem) }
-        }
-    }
-
-    private func cancelAlerts() {
-        let center = UNUserNotificationCenter.current(), ids = [Self.pausedNotification, Self.failedNotification]
-        center.removePendingNotificationRequests(withIdentifiers: ids)
-        center.removeDeliveredNotifications(withIdentifiers: ids)
-    }
-
-    private func beginBackgroundTask() {
-        backgroundLock.lock()
-        defer { backgroundLock.unlock() }
-        guard backgroundTask == .invalid else { return }
-        let active = active
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "resume recording") { [weak self] in
-            if let active { active.journal.append(LogEntry(t: active.elapsed, kind: .backgroundTimeExpired)) }
-            self?.endBackgroundTask()
-        }
-    }
-
-    private func endBackgroundTask() {
-        backgroundLock.lock()
-        defer { backgroundLock.unlock() }
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask)
-        backgroundTask = .invalid
     }
 }
 
