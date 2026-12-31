@@ -4,20 +4,24 @@ import Foundation
 /// It never looks at notifications, so it also catches gaps the system didn't announce.
 public struct GapDetector: Sendable {
     /// Smaller differences are timestamp jitter.
-    public let missingTolerance: Double
+    static let missingTolerance = 0.02
     /// Shorter runs of zeros are normal when the microphone starts.
-    public let zeroRunMinimum: Double
+    static let zeroRunMinimum = 1.0
     /// The microphone always takes a moment to start. Longer than this counts as a gap.
-    public static let startupTolerance = 1.0
+    static let startupTolerance = 1.0
+    /// The last buffer is always a little behind the moment the user taps Stop.
+    static let endTolerance = 1.0
+    /// How much audio the app asks for in each buffer, in seconds.
+    public static let bufferLength = 0.4
+    /// How long after the last buffer ended the audio counts as missing. Has to be well over
+    /// `bufferLength`, because a buffer only arrives once it is full, and a little late.
+    static let arrivalTolerance = 1.5
 
     public private(set) var firstBufferStart: Double?
     public private(set) var lastBufferEnd: Double?
     private var zeroRunStart: Double?
 
-    public init(missingTolerance: Double = 0.02, zeroRunMinimum: Double = 1) {
-        self.missingTolerance = missingTolerance
-        self.zeroRunMinimum = zeroRunMinimum
-    }
+    public init() {}
 
     /// Length of the run of zeros in progress, if there is one.
     public var currentZeroRun: Double {
@@ -29,14 +33,13 @@ public struct GapDetector: Sendable {
     /// seconds since the session started.
     public func ongoingGap(at now: Double) -> Double {
         let since = zeroRunStart ?? lastBufferEnd ?? 0
-        // Buffers cover 0.4 s and arrive a little late, so a short wait is normal.
-        let missing = now - (lastBufferEnd ?? 0) > 1.5
-        return missing || currentZeroRun >= zeroRunMinimum ? now - since : 0
+        let missing = now - (lastBufferEnd ?? 0) > Self.arrivalTolerance
+        return missing || currentZeroRun >= Self.zeroRunMinimum ? now - since : 0
     }
 
     public mutating func ingest(start: Double, duration: Double, isAllZero: Bool) -> [RawGap] {
         var gaps: [RawGap] = []
-        if let lastBufferEnd, start - lastBufferEnd > missingTolerance {
+        if let lastBufferEnd, start - lastBufferEnd > Self.missingTolerance {
             if let zeros = closeZeroRun(at: lastBufferEnd) { gaps.append(zeros) }
             gaps.append(RawGap(start: lastBufferEnd, end: start, kind: .missing))
         }
@@ -62,8 +65,7 @@ public struct GapDetector: Sendable {
         }
         var gaps: [RawGap] = []
         if let zeros = closeZeroRun(at: last) { gaps.append(zeros) }
-        // The last buffer is always a little behind the moment the user taps Stop.
-        if end - last > 1 {
+        if end - last > Self.endTolerance {
             gaps.append(RawGap(start: last, end: end, kind: .missing))
             lastBufferEnd = end
         }
@@ -73,7 +75,7 @@ public struct GapDetector: Sendable {
     private mutating func closeZeroRun(at end: Double) -> RawGap? {
         guard let start = zeroRunStart else { return nil }
         zeroRunStart = nil
-        guard end - start >= zeroRunMinimum else { return nil }
+        guard end - start >= Self.zeroRunMinimum else { return nil }
         return RawGap(start: start, end: end, kind: .zeros)
     }
 }

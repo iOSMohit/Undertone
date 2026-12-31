@@ -222,9 +222,14 @@ private struct Phone {
         phone.send(.interruptionEnded)
         phone.send(.stopped)
         phone.send(.started)
+        // The old retry comes due 0.2 s before the new one.
+        phone.run(0.2)
         phone.send(.interruptionBegan)
         phone.send(.interruptionEnded)
-        #expect(phone.retries.count == 2)
-        #expect(phone.retries[0].number != phone.retries[1].number)
+        phone.microphoneAvailable = true
+        phone.run(0.2)
+        #expect(phone.starts.isEmpty)
+        phone.run(0.2)
+        #expect(phone.starts.count == 1 && phone.policy.state == .recording)
     }
 }

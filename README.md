@@ -64,13 +64,14 @@ Found during testing:
 | Phone rings, not answered | Asks iOS not to interrupt the recording for this. |
 | AirPods connect or disconnect | Stays on the iPhone's microphone. If iOS stops the engine anyway, rebuilds it and starts a new file. |
 | No audio for 3 s, or only zeros for 10 s | Restarts the engine, waiting longer each time until real audio arrives. Alerts you at the third restart. |
+| You can't be alerted, for example because notifications are off | Keeps recording, and notes it in the log. |
 | Audio can't be saved | Stops, alerts you and shows the reason. Recording won't start with less than 500 MB free. |
 
 **Finding gaps.** Each buffer's capture time is compared with the end of the previous one. A difference over 20 ms is a gap, and so is a second or more of exact zeros. This doesn't depend on iOS announcing anything. Times come from a clock that keeps running while the phone sleeps.
 
 **Naming the cause.** The app logs calls, interruptions, route changes and restarts separately, then matches them to each gap by time. A gap with nothing nearby is reported as "Unknown". The number of active calls is logged with each interruption, so call waiting doesn't confuse it.
 
-**Checking the files.** Each report opens every finished audio file and measures its real length. It shows how many are damaged, and how much audio the gap list fails to explain, which should be close to zero.
+**Checking the files.** Each report opens every finished audio file and measures its real length. It shows how many are damaged, and how much audio the gap list fails to explain, which should be close to zero. If any lines of the log can't be read, the report says how many.
 
 **Battery and memory.** Sampled once a minute. Memory is `phys_footprint`, the figure iOS uses for its own limit.
 
@@ -92,4 +93,8 @@ Unplug the phone for all three runs, and keep the brightness, network and other 
 
 ## Tests
 
-`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, and the rules for retries, restarts and alerts. Interruptions, the microphone and battery drain can't be tested without a phone.
+`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, damaged logs, the exported files, and the rules for retries, restarts and alerts.
+
+The app's own tests run in the simulator with **Product > Test** in Xcode. They cover splitting audio into files, failed saves, late audio, and finding, recovering and exporting sessions.
+
+Interruptions, the microphone and battery drain can't be tested without a phone.

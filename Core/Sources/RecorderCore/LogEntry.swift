@@ -20,9 +20,13 @@ public struct LogEntry: Codable, Equatable, Sendable {
         case appForeground, appBackground
         /// iOS took back the time it gives an app to finish work in the background.
         case backgroundTimeExpired
+        /// The user couldn't be alerted, for example because notifications aren't allowed.
+        case alertFailed
         case screenLocked, screenUnlocked
         case gap
         case sample
+
+        var endsSession: Bool { self == .sessionStopped || self == .sessionRecovered }
     }
 
     public var t: Double
@@ -51,6 +55,33 @@ public struct LogEntry: Codable, Equatable, Sendable {
     }
 }
 
+/// Use these for the kinds that carry data, so that none of it is left out or mixed up.
+extension LogEntry {
+    public static func firstBuffer(at t: Double, captured: Double) -> LogEntry {
+        LogEntry(t: t, kind: .firstBuffer, seconds: captured)
+    }
+
+    public static func segmentOpened(at t: Double, file: String) -> LogEntry {
+        LogEntry(t: t, kind: .segmentOpened, detail: file)
+    }
+
+    public static func segmentClosed(at t: Double, file: String, length: Double) -> LogEntry {
+        LogEntry(t: t, kind: .segmentClosed, detail: file, seconds: length)
+    }
+
+    public static func gap(_ gap: RawGap, at t: Double) -> LogEntry {
+        LogEntry(t: t, kind: .gap, detail: gap.kind.rawValue, gap: gap)
+    }
+
+    public static func sample(_ sample: Sample, at t: Double) -> LogEntry {
+        LogEntry(t: t, kind: .sample, sample: sample)
+    }
+
+    public static func interruptionBegan(at t: Double, reason: String, calls: Int) -> LogEntry {
+        LogEntry(t: t, kind: .interruptionBegan, detail: reason, calls: calls)
+    }
+}
+
 /// A stretch with no usable audio, before a cause has been worked out.
 public struct RawGap: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
@@ -74,11 +105,15 @@ public struct RawGap: Codable, Equatable, Sendable {
 
 /// A periodic reading of the phone's state.
 public struct Sample: Codable, Equatable, Sendable {
+    /// Seconds between two samples. The battery's margin of error depends on it.
+    public static let interval = 60.0
+
     /// 0...1, or nil when the system doesn't report it.
     public var battery: Double?
     public var charging: Bool
     /// `phys_footprint`, the number iOS uses for its memory limit.
     public var memoryBytes: UInt64
+    public var memoryMB: Double { Double(memoryBytes) / 1_048_576 }
     public var thermal: String
     public var input: String
     public var recording: Bool

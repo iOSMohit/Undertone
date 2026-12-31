@@ -70,6 +70,9 @@ public struct RecoveryPolicy: Sendable {
     static let retryDelays = [0.3, 1, 2, 3, 4]
     static let restartsBeforeAlert = 3
     static let failedSavesBeforeStopping = 3
+    /// Seconds without a buffer, and seconds of only zeros, before the engine is restarted.
+    static let quietLimit = 3.0
+    static let zeroRunLimit = 10.0
 
     public private(set) var state = State.idle
     private var failures = 0
@@ -157,9 +160,9 @@ public struct RecoveryPolicy: Sendable {
 
         let quiet = now - max(health.lastBuffer ?? 0, engineStartedAt)
         let problem: String
-        if quiet > 3 {
+        if quiet > Self.quietLimit {
             problem = String(format: "no buffers for %.0f s", quiet)
-        } else if health.zeroRun > 10 {
+        } else if health.zeroRun > Self.zeroRunLimit {
             problem = String(format: "only zeros for %.0f s", health.zeroRun)
         } else {
             // An engine that has started proves nothing. Only real audio means it is working.

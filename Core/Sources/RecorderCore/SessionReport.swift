@@ -1,43 +1,45 @@
 import Foundation
 
 public struct BatteryUse: Equatable, Sendable {
-    public var percentPerHour: Double
+    public let percentPerHour: Double
     /// Plus or minus, from the size of the steps iOS reports the level in.
-    public var uncertainty: Double
-    public var hours: Double
+    public let uncertainty: Double
+    public let hours: Double
 }
 
 public struct MemoryUse: Equatable, Sendable {
-    public var startMB: Double
-    public var peakMB: Double
-    public var endMB: Double
+    public let startMB: Double
+    public let peakMB: Double
+    public let endMB: Double
     /// Slope of a straight-line fit, leaving out the first five minutes. Nil under 30 minutes.
-    public var growthMBPerHour: Double?
+    public let growthMBPerHour: Double?
 }
 
 /// Everything here is computed from a session's log, so it can be recomputed later.
 public struct SessionReport: Sendable {
-    public var startedAt: Date?
-    public var device: String?
+    public let startedAt: Date?
+    public let device: String?
     /// From the first captured buffer to the end of the session. If audio was late or never came,
     /// from the moment the session started.
-    public var elapsed: Double
-    public var gaps: [Gap]
-    public var battery: BatteryUse?
-    public var batteryNote: String?
-    public var memory: MemoryUse?
-    public var lockedSeconds: Double
-    public var endedUnexpectedly: Bool
+    public let elapsed: Double
+    public let gaps: [Gap]
+    public let battery: BatteryUse?
+    public let batteryNote: String?
+    public let memory: MemoryUse?
+    public let lockedSeconds: Double
+    public let endedUnexpectedly: Bool
     /// The last line logged before the app was terminated.
-    public var lastSignOfLife: Double?
-    public var samples: [(t: Double, sample: Sample)]
+    public let lastSignOfLife: Double?
+    /// Lines of the log that couldn't be read, so the report may be missing something.
+    public let skippedLines: Int
+    public let samples: [(t: Double, sample: Sample)]
     /// Audio in finished files, measured from the files themselves when they were given. Includes
     /// runs of zeros, because those are written too.
-    public var writtenSeconds: Double
-    public var zeroSeconds: Double
+    public let writtenSeconds: Double
+    public let zeroSeconds: Double
     /// Finished files, and how many of them can't be opened or are shorter than what was written.
     /// Nil if the files weren't checked.
-    public var fileCheck: (files: Int, damaged: Int)?
+    public let fileCheck: (files: Int, damaged: Int)?
 
     public var lost: Double { gaps.reduce(0) { $0 + $1.duration } }
     public var captured: Double { max(0, elapsed - lost) }
@@ -48,25 +50,27 @@ public struct SessionReport: Sendable {
     static let fileTolerance = 0.25
 
     /// `fileLengths` is the real length in seconds of each audio file that could be opened, by name.
-    public init(entries: [LogEntry], startedAt: Date? = nil, fileLengths: [String: Double]? = nil) {
+    /// `startedAt` is only used if the log doesn't say when the session started.
+    public init(entries: [LogEntry], startedAt: Date? = nil, fileLengths: [String: Double]? = nil,
+                skippedLines: Int = 0) {
         let start = entries.first { $0.kind == .sessionStarted }
         device = start?.detail
-        self.startedAt = startedAt
-        let first = entries.first { $0.kind == .firstBuffer }.map { $0.seconds ?? $0.t } ?? 0
+        self.startedAt = start?.date ?? startedAt
+        self.skippedLines = skippedLines
+        let first = entries.first { $0.kind == .firstBuffer }?.seconds
         let last = entries.map(\.t).max() ?? 0
-        let end = entries.last { $0.kind == .sessionStopped || $0.kind == .sessionRecovered }?.t ?? last
+        let end = entries.last { $0.kind.endsSession }?.t ?? last
         // A late start is in the gap list, so it has to be in the length too.
-        let startedLate = entries.contains { $0.gap?.start == 0 }
-        elapsed = max(0, end - (startedLate ? 0 : first))
+        let startedOnTime = first.flatMap { $0 <= GapDetector.startupTolerance ? $0 : nil }
+        elapsed = max(0, end - (startedOnTime ?? 0))
 
         var raw = entries.compactMap(\.gap)
-        if raw.isEmpty, end > GapDetector.startupTolerance, !entries.contains(where: { $0.kind == .firstBuffer }) {
-            raw = [RawGap(start: 0, end: end, kind: .missing)]
-        }
         endedUnexpectedly = entries.contains { $0.kind == .sessionRecovered }
         if endedUnexpectedly {
             raw = Self.addingLostSegment(to: raw, entries: entries, end: end)
             lastSignOfLife = entries.last { $0.kind != .sessionRecovered }?.t
+        } else {
+            lastSignOfLife = nil
         }
         gaps = CauseResolver.resolve(raw, entries: entries)
         zeroSeconds = raw.filter { $0.kind == .zeros }.reduce(0) { $0 + $1.duration }
@@ -80,19 +84,23 @@ public struct SessionReport: Sendable {
             fileCheck = (closed.count, damaged.count)
         } else {
             writtenSeconds = closed.compactMap(\.seconds).reduce(0, +)
+            fileCheck = nil
         }
 
         samples = entries.compactMap { entry in entry.sample.map { (entry.t, $0) } }
-        (battery, batteryNote) = Self.battery(samples)
-        memory = Self.memory(samples)
+        (battery, batteryNote) = Self.batteryUse(samples)
+        memory = Self.memoryUse(samples)
+        lockedSeconds = Self.lockedTime(entries, until: lastSignOfLife ?? end)
+    }
 
+    private static func lockedTime(_ entries: [LogEntry], until end: Double) -> Double {
         var locked = 0.0, lockedAt: Double?
         for entry in entries {
             if entry.kind == .screenLocked, lockedAt == nil { lockedAt = entry.t }
             if entry.kind == .screenUnlocked, let from = lockedAt { locked += entry.t - from; lockedAt = nil }
         }
-        if let lockedAt { locked += max(0, (lastSignOfLife ?? end) - lockedAt) }
-        lockedSeconds = locked
+        if let lockedAt { locked += max(0, end - lockedAt) }
+        return locked
     }
 
     /// An .m4a that was never closed can't be played, so everything in it counts as lost.
@@ -109,7 +117,7 @@ public struct SessionReport: Sendable {
         return raw.filter { $0.start < opened.t } + [RawGap(start: opened.t, end: end, kind: .missing)]
     }
 
-    static func battery(_ samples: [(t: Double, sample: Sample)]) -> (BatteryUse?, String?) {
+    static func batteryUse(_ samples: [(t: Double, sample: Sample)]) -> (BatteryUse?, String?) {
         if samples.contains(where: { $0.sample.charging }) {
             return (nil, "The phone was charging during this session, so battery use can't be measured.")
         }
@@ -122,11 +130,11 @@ public struct SessionReport: Sendable {
             changes.append(next)
         }
         // Between two changes the drop is known exactly. Only the time of each change is
-        // uncertain, by the one-minute sampling interval.
+        // uncertain, by up to one sampling interval each.
         if let from = changes.first, let to = changes.last, to.t > from.t {
             let hours = (to.t - from.t) / 3600
             let rate = (from.level - to.level) / hours
-            return (BatteryUse(percentPerHour: rate, uncertainty: abs(rate) * (120 / (to.t - from.t)), hours: hours), nil)
+            return (BatteryUse(percentPerHour: rate, uncertainty: abs(rate) * (2 * Sample.interval / (to.t - from.t)), hours: hours), nil)
         }
         let hours = (last.t - first.t) / 3600
         guard changes.count == 1 else {
@@ -141,8 +149,8 @@ public struct SessionReport: Sendable {
                 "Only one change in level was seen, so this is a rough estimate.")
     }
 
-    static func memory(_ samples: [(t: Double, sample: Sample)]) -> MemoryUse? {
-        let points = samples.map { (t: $0.t, mb: Double($0.sample.memoryBytes) / 1_048_576) }
+    static func memoryUse(_ samples: [(t: Double, sample: Sample)]) -> MemoryUse? {
+        let points = samples.map { (t: $0.t, mb: $0.sample.memoryMB) }
         guard let first = points.first, let last = points.last else { return nil }
         let settled = points.filter { $0.t - first.t >= 300 }
         var growth: Double?

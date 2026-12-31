@@ -141,6 +141,14 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         #expect(cause(gap, [LogEntry(t: 200, kind: .interruptionBegan)]).cause == .unknown)
     }
 
+    @Test func theOtherCauses() {
+        let unplugged = RouteDetail.make(old: "MicrophoneBuiltIn to Headphones", new: "MicrophoneBuiltIn to Speaker", reason: "reason 2")
+        #expect(cause(gap, [LogEntry(t: 100, kind: .routeChanged, detail: unplugged)]).cause == .otherRouteChange)
+        #expect(cause(gap, [LogEntry(t: 100, kind: .writeFailed)]).cause == .writeFailed)
+        let reset = cause(gap, [LogEntry(t: 100, kind: .interruptionBegan), LogEntry(t: 101, kind: .mediaServicesReset)])
+        #expect(reset.cause == .mediaServicesReset && reset.alsoSeen == [.otherInterruption])
+    }
+
     @Test func zerosThenRestartIsOneGap() {
         let gaps = CauseResolver.resolve([RawGap(start: 10, end: 20, kind: .zeros), RawGap(start: 20, end: 20.4, kind: .missing)],
                                          entries: [LogEntry(t: 20, kind: .watchdogFired)])
@@ -181,7 +189,7 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
 
     @Test func totalsAddUp() {
         let r = SessionReport(entries: [
-            LogEntry(t: 0, kind: .sessionStarted, detail: "iPhone"), LogEntry(t: 0.5, kind: .firstBuffer),
+            LogEntry(t: 0, kind: .sessionStarted, detail: "iPhone"), .firstBuffer(at: 0.5, captured: 0.5),
             LogEntry(t: 0.5, kind: .segmentOpened, detail: "1"), LogEntry(t: 10, kind: .screenLocked),
             LogEntry(t: 97, kind: .callStarted), LogEntry(t: 100.5, kind: .interruptionBegan, calls: 1),
             LogEntry(t: 100.5, kind: .segmentClosed, detail: "1", seconds: 100),
@@ -200,7 +208,7 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         defer { try? FileManager.default.removeItem(at: url) }
         do {
             let journal = try Journal(url: url)
-            for e in [LogEntry(t: 0, kind: .sessionStarted), LogEntry(t: 0, kind: .firstBuffer),
+            for e in [LogEntry(t: 0, kind: .sessionStarted), .firstBuffer(at: 0, captured: 0),
                       LogEntry(t: 0, kind: .segmentOpened, detail: "1"),
                       LogEntry(t: 300, kind: .segmentClosed, detail: "1", seconds: 300),
                       LogEntry(t: 300, kind: .segmentOpened, detail: "2"), sample(420, battery: 0.5)] { journal.append(e) }
@@ -210,9 +218,10 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         try handle.write(contentsOf: Data("{\"t\":43".utf8)) // cut off mid-write
         try handle.close()
 
-        Journal.recoverIfNeeded(url)
-        Journal.recoverIfNeeded(url) // must not add a second ending
-        let entries = Journal.read(url)
+        try Journal.recoverIfNeeded(url)
+        try Journal.recoverIfNeeded(url) // must not add a second ending
+        let log = try Journal.read(url), entries = log.entries
+        #expect(log.skippedLines == 1)
         #expect(entries.filter { $0.kind == .sessionRecovered }.count == 1)
         let r = SessionReport(entries: entries)
         #expect(r.endedUnexpectedly && r.captured == 300 && r.lost == 120)
@@ -231,8 +240,8 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
                       LogEntry(t: 3600, kind: .segmentClosed, detail: "1", seconds: 3600),
                       sample(3630, battery: 0.5)] { journal.append(e) }
         }
-        Journal.recoverIfNeeded(url, now: started.addingTimeInterval(8 * 3600))
-        let r = SessionReport(entries: Journal.read(url))
+        try Journal.recoverIfNeeded(url, now: started.addingTimeInterval(8 * 3600))
+        let r = SessionReport(entries: try Journal.read(url).entries)
         #expect(r.elapsed == 8 * 3600 && r.captured == 3600)
         #expect(r.gaps.map(\.cause) == [.appTerminated])
         #expect(r.lastSignOfLife == 3630 && r.lockedSeconds == 3620)
@@ -240,13 +249,11 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
     }
 
     @Test func aSessionWithNoAudioIsAllGap() {
-        // As logged now, and as logged before the detector counted this.
-        for gap in [[LogEntry(t: 28800, kind: .gap, gap: RawGap(start: 0, end: 28800, kind: .missing))], []] {
-            let r = SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted),
-                LogEntry(t: 5, kind: .watchdogFired, detail: "no buffers for 5 s")] + gap + [LogEntry(t: 28800, kind: .sessionStopped)])
-            #expect(r.elapsed == 28800 && r.captured == 0)
-            #expect(r.gaps.map(\.cause) == [.engineStalled])
-        }
+        let r = SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted),
+            LogEntry(t: 5, kind: .watchdogFired, detail: "no buffers for 5 s"),
+            .gap(RawGap(start: 0, end: 28800, kind: .missing), at: 28800), LogEntry(t: 28800, kind: .sessionStopped)])
+        #expect(r.elapsed == 28800 && r.captured == 0)
+        #expect(r.gaps.map(\.cause) == [.engineStalled])
     }
 
     @Test func aLateStartIsCounted() {
@@ -275,5 +282,80 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         // From a real 96-second session, which was reported as 186% an hour.
         let r = SessionReport(entries: [sample(0, battery: 0.5), sample(61, battery: 0.45), sample(97, battery: 0.45)])
         #expect(r.battery == nil && r.batteryNote != nil)
+    }
+
+    @Test func oneBatteryStepInALongSessionIsARoughRate() throws {
+        let r = SessionReport(entries: [sample(0, battery: 0.5), sample(3600, battery: 0.45), sample(7200, battery: 0.45)])
+        let battery = try #require(r.battery)
+        #expect(abs(battery.percentPerHour - 2.5) < 0.001 && abs(battery.uncertainty - 2.5) < 0.001)
+        #expect(r.batteryNote != nil)
+    }
+
+    @Test func theLoggedStartTimeWins() {
+        let logged = Date(timeIntervalSince1970: 1_800_000_000), fromName = logged.addingTimeInterval(5.5 * 3600)
+        #expect(SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted, date: logged)], startedAt: fromName).startedAt == logged)
+        #expect(SessionReport(entries: [], startedAt: fromName).startedAt == fromName)
+    }
+
+    @Test func csvFilesQuoteWhatNeedsIt() {
+        let r = SessionReport(entries: [
+            LogEntry(t: 10, kind: .writeFailed, detail: "Disk 1: \"Full\", try later"),
+            .gap(RawGap(start: 10, end: 12.5, kind: .missing), at: 12.5), sample(60, battery: 0.85, mb: 20),
+            sample(120, battery: nil, mb: 21.5, charging: true),
+        ])
+        #expect(r.gapsCSV == """
+            start_s,end_s,duration_s,cause,also_seen,evidence
+            10.00,12.50,2.50,Couldn't write the file,,"+0.0s writeFailed (Disk 1: ""Full"", try later)"
+
+            """)
+        #expect(r.samplesCSV == """
+            t_s,battery_percent,charging,memory_mb,thermal,input,recording
+            60.00,85,false,20.00,nominal,MicrophoneBuiltIn,true
+            120.00,,true,21.50,nominal,MicrophoneBuiltIn,true
+
+            """)
+    }
+}
+
+@Suite struct JournalTests {
+    private let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+    @Test func countsLinesInARowThatWereNotSaved() throws {
+        defer { try? FileManager.default.removeItem(at: url) }
+        let journal = try Journal(url: url)
+        // JSON has no way to write this number.
+        journal.append(LogEntry(t: .nan, kind: .appForeground))
+        journal.append(LogEntry(t: .nan, kind: .appForeground))
+        #expect(journal.failedWrites == 2)
+        journal.append(LogEntry(t: 1, kind: .appForeground))
+        #expect(journal.failedWrites == 0)
+        #expect(try Journal.read(url).entries.count == 1)
+    }
+
+    @Test func aDamagedLineIsCountedAndReported() throws {
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("{\"t\":0,\"kind\":\"sessionStarted\"}\nnonsense\n{\"t\":9,\"kind\":\"sessionStopped\"}\n".utf8).write(to: url)
+        let log = try Journal.read(url)
+        #expect(log.entries.count == 2 && log.skippedLines == 1)
+        let r = SessionReport(entries: log.entries, skippedLines: log.skippedLines)
+        #expect(r.markdown.contains("| Log lines that couldn't be read | 1 |"))
+    }
+
+    @Test func aMissingLogIsAnError() {
+        #expect(throws: (any Error).self) { try Journal.read(url) }
+        #expect(throws: (any Error).self) { try Journal.recoverIfNeeded(url) }
+    }
+
+    @Test func aFinishedLogIsNotTouched() throws {
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            let journal = try Journal(url: url)
+            journal.append(LogEntry(t: 0, kind: .sessionStarted))
+            for i in 1...100 { journal.append(LogEntry(t: Double(i), kind: .appForeground)) }
+            journal.append(LogEntry(t: 101, kind: .sessionStopped))
+        }
+        let before = try Data(contentsOf: url)
+        try Journal.recoverIfNeeded(url)
+        #expect(try Data(contentsOf: url) == before)
     }
 }

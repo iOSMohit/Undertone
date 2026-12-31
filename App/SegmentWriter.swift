@@ -9,62 +9,51 @@ import RecorderCore
 final class SegmentWriter: @unchecked Sendable {
     static let segmentLength = 300.0
 
+    /// What the recorder and the screen read.
+    struct Status {
+        fileprivate var detector = GapDetector()
+        fileprivate(set) var lastArrival: Double?
+        fileprivate(set) var lastRealAudio: Double?
+        /// In a row.
+        fileprivate(set) var failedSaves = 0
+        fileprivate(set) var gapCount = 0
+        fileprivate(set) var gapSeconds = 0.0
+
+        var zeroRun: Double { detector.currentZeroRun }
+
+        /// `sessionTime` is in seconds since the session started.
+        func ongoingGap(at sessionTime: Double) -> Double { detector.ongoingGap(at: sessionTime) }
+    }
+
     private let folder: URL
-    private let log: (LogEntry.Kind, String?, RawGap?, Double?) -> Void
+    private let log: (LogEntry) -> Void
     private let toSessionTime: (Double) -> Double
     private let lock = NSLock()
 
-    private var detector = GapDetector()
+    private var current = Status()
     private var file: AVAudioFile?
     private var fileName = ""
     private var fileFrames: AVAudioFramePosition = 0
     private var index = 0
-    private var lastArrival: Double?
-    private var gapCount = 0
-    private var gapSeconds = 0.0
-    /// In a row.
-    private var failedSaves = 0
-    private var lastRealAudio: Double?
     private var finished = false
     /// Audio is only accepted from this engine. Nil while there is none.
     private var currentEngine: Int?
     private var engineCount = 0
-    /// What the screen reads. It has its own lock, because `lock` is held while writing to disk.
-    private let published = OSAllocatedUnfairLock(initialState: Published())
+    /// A copy of `current` with its own lock, because `lock` is held while writing to disk.
+    private let published = OSAllocatedUnfairLock(initialState: Status())
 
-    private struct Published {
-        var detector = GapDetector()
-        var status = Status(zeroRun: 0, gapCount: 0, gapSeconds: 0, failedSaves: 0, ongoingGap: 0)
-    }
-
-    init(folder: URL, toSessionTime: @escaping (Double) -> Double,
-         log: @escaping (LogEntry.Kind, String?, RawGap?, Double?) -> Void) {
+    init(folder: URL, toSessionTime: @escaping (Double) -> Double, log: @escaping (LogEntry) -> Void) {
         self.folder = folder
         self.toSessionTime = toSessionTime
         self.log = log
     }
 
-    struct Status {
-        var lastArrival: Double?
-        var zeroRun: Double
-        var gapCount: Int
-        var gapSeconds: Double
-        var lastRealAudio: Double?
-        var failedSaves: Int
-        var ongoingGap: Double
-    }
+    var status: Status { published.withLock { $0 } }
 
-    var status: Status {
-        let latest = published.withLock { $0 }
-        var status = latest.status
-        status.ongoingGap = latest.detector.ongoingGap(at: toSessionTime(Clock.now()))
-        return status
-    }
+    private var sessionTime: Double { toSessionTime(SystemClock.now()) }
 
     private func publish() {
-        let latest = Published(detector: detector, status: Status(
-            lastArrival: lastArrival, zeroRun: detector.currentZeroRun, gapCount: gapCount, gapSeconds: gapSeconds,
-            lastRealAudio: lastRealAudio, failedSaves: failedSaves, ongoingGap: 0))
+        let latest = current
         published.withLock { $0 = latest }
     }
 
@@ -85,24 +74,27 @@ final class SegmentWriter: @unchecked Sendable {
         defer { publish() }
 
         let duration = Double(buffer.frameLength) / buffer.format.sampleRate
-        let arrival = Clock.now()
-        let start = time.isHostTimeValid ? Clock.continuous(hostTime: time.hostTime) : arrival - duration
-        lastArrival = arrival
+        let arrival = SystemClock.now()
+        let start = time.isHostTimeValid ? SystemClock.continuous(hostTime: time.hostTime) : arrival - duration
+        current.lastArrival = arrival
 
         do {
             try write(buffer)
-            failedSaves = 0
+            current.failedSaves = 0
         } catch {
             // Not passed to the detector, so audio that didn't reach the disk shows up as a gap.
             closeFile()
-            failedSaves += 1
-            if failedSaves == 1 { log(.writeFailed, Self.describe(error), nil, nil) }
+            current.failedSaves += 1
+            if current.failedSaves == 1 {
+                log(LogEntry(t: sessionTime, kind: .writeFailed, detail: error.logDescription))
+            }
             return
         }
         let isAllZero = Self.isAllZero(buffer)
-        if !isAllZero { lastRealAudio = arrival }
-        if detector.firstBufferStart == nil { log(.firstBuffer, nil, nil, toSessionTime(start)) }
-        record(detector.ingest(start: toSessionTime(start), duration: duration, isAllZero: isAllZero))
+        if !isAllZero { current.lastRealAudio = arrival }
+        let captured = toSessionTime(start)
+        if current.detector.firstBufferStart == nil { log(.firstBuffer(at: sessionTime, captured: captured)) }
+        record(current.detector.ingest(start: captured, duration: duration, isAllZero: isAllZero))
     }
 
     /// Called whenever the engine goes down, so the file is safe on disk during a long phone call.
@@ -119,7 +111,8 @@ final class SegmentWriter: @unchecked Sendable {
             guard !finished else { return }
             finished = true
             closeFile()
-            record(detector.finish(at: toSessionTime(Clock.now())))
+            record(current.detector.finish(at: sessionTime))
+            publish()
         }
     }
 
@@ -143,7 +136,7 @@ final class SegmentWriter: @unchecked Sendable {
                 commonFormat: buffer.format.commonFormat,
                 interleaved: buffer.format.isInterleaved)
             fileFrames = 0
-            log(.segmentOpened, fileName, nil, nil)
+            log(.segmentOpened(at: sessionTime, file: fileName))
         }
         try file?.write(from: buffer)
         fileFrames += AVAudioFramePosition(buffer.frameLength)
@@ -153,14 +146,14 @@ final class SegmentWriter: @unchecked Sendable {
         guard let file else { return }
         let seconds = Double(fileFrames) / file.processingFormat.sampleRate
         self.file = nil // AVAudioFile finalises the file when it is released.
-        log(.segmentClosed, fileName, nil, seconds)
+        log(.segmentClosed(at: sessionTime, file: fileName, length: seconds))
     }
 
     private func record(_ gaps: [RawGap]) {
         for gap in gaps {
-            gapCount += 1
-            gapSeconds += gap.duration
-            log(.gap, gap.kind.rawValue, gap, nil)
+            current.gapCount += 1
+            current.gapSeconds += gap.duration
+            log(.gap(gap, at: sessionTime))
         }
     }
 
@@ -172,10 +165,5 @@ final class SegmentWriter: @unchecked Sendable {
             for i in 0..<count where channels[channel][i] != 0 { return false }
         }
         return true
-    }
-
-    static func describe(_ error: Error) -> String {
-        let error = error as NSError
-        return "\(error.domain) \(error.code)"
     }
 }

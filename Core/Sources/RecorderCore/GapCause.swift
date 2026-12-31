@@ -1,6 +1,6 @@
 import Foundation
 
-public enum GapCause: String, Codable, CaseIterable, Sendable {
+public enum GapCause: String, Sendable {
     case appTerminated = "App was terminated"
     case mediaServicesReset = "Audio system restarted"
     case phoneCall = "Phone call"
@@ -16,12 +16,12 @@ public enum GapCause: String, Codable, CaseIterable, Sendable {
 }
 
 public struct Gap: Equatable, Sendable {
-    public var start: Double
-    public var end: Double
-    public var cause: GapCause
+    public let start: Double
+    public let end: Double
+    public let cause: GapCause
     /// Everything else that happened during the gap and could have made it longer.
-    public var alsoSeen: [GapCause]
-    public var evidence: [String]
+    public let alsoSeen: [GapCause]
+    public let evidence: [String]
     public var duration: Double { end - start }
 }
 

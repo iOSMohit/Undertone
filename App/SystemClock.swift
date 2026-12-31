@@ -2,7 +2,7 @@ import AVFAudio
 
 /// Seconds since boot, including time asleep. `mach_absolute_time` stops while the phone sleeps,
 /// which would make a gap look shorter than it was.
-enum Clock {
+enum SystemClock {
     static func now() -> Double {
         Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
     }

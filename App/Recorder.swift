@@ -19,7 +19,8 @@ final class Recorder: NSObject, @unchecked Sendable {
         var gapCount = 0
         var gapSeconds = 0.0
         var bluetoothConnected = false
-        var startedAt: Date?
+        /// The session being recorded, so the list can leave it out.
+        var activeSessionID: SessionFolder.ID?
         /// How long there has been no audio, if that's happening right now.
         var ongoingGap = 0.0
         /// Why the last session stopped by itself.
@@ -27,12 +28,13 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     enum StartError: LocalizedError {
-        case microphoneDenied, noInput, storageFull
+        case microphoneDenied, noInput, storageFull, noActiveSession
         var errorDescription: String? {
             switch self {
             case .microphoneDenied: "Allow microphone access in Settings to record."
             case .noInput: "No microphone is available right now."
             case .storageFull: "Free up at least 500 MB of storage to record."
+            case .noActiveSession: "There is no session to record."
             }
         }
     }
@@ -50,10 +52,8 @@ final class Recorder: NSObject, @unchecked Sendable {
     private var state: State { policy.state }
     private var failure: String?
     private var engine: AVAudioEngine?
-    private var writer: SegmentWriter?
-    private var journal: Journal?
-    private var origin = 0.0
-    private var startedAt: Date?
+    /// Set for as long as there is a session, whatever state the recording is in.
+    private var active: ActiveSession?
 
     private var timer: DispatchSourceTimer?
     private var lastSample = 0.0
@@ -68,10 +68,20 @@ final class Recorder: NSObject, @unchecked Sendable {
     private let backgroundLock = NSLock()
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
+    private struct ActiveSession {
+        let id: SessionFolder.ID
+        let journal: Journal
+        let writer: SegmentWriter
+        /// When it started, on `SystemClock`.
+        let origin: Double
+
+        /// Seconds since it started.
+        var elapsed: Double { SystemClock.now() - origin }
+    }
+
     private struct Published {
         var snapshot = Snapshot()
-        var origin = 0.0
-        var writer: SegmentWriter?
+        var active: ActiveSession?
     }
 
     override init() {
@@ -85,21 +95,20 @@ final class Recorder: NSObject, @unchecked Sendable {
     var snapshot: Snapshot {
         let latest = published.withLockUnchecked { $0 }
         var snapshot = latest.snapshot
-        guard snapshot.state != .idle else { return snapshot }
-        snapshot.elapsed = Clock.now() - latest.origin
-        if let status = latest.writer?.status {
-            snapshot.ongoingGap = status.ongoingGap
-            snapshot.gapCount = status.gapCount + (status.ongoingGap > 0 ? 1 : 0)
-            snapshot.gapSeconds = status.gapSeconds + status.ongoingGap
-        }
+        guard snapshot.state != .idle, let active = latest.active else { return snapshot }
+        let status = active.writer.status
+        snapshot.elapsed = active.elapsed
+        snapshot.ongoingGap = status.ongoingGap(at: snapshot.elapsed)
+        snapshot.gapCount = status.gapCount + (snapshot.ongoingGap > 0 ? 1 : 0)
+        snapshot.gapSeconds = status.gapSeconds + snapshot.ongoingGap
         return snapshot
     }
 
     private func publish() {
         let latest = Published(
             snapshot: Snapshot(state: state, bluetoothConnected: route.contains("Bluetooth"),
-                               startedAt: startedAt, failure: failure),
-            origin: origin, writer: writer)
+                               activeSessionID: active?.id, failure: failure),
+            active: active)
         published.withLockUnchecked { $0 = latest }
     }
 
@@ -108,13 +117,23 @@ final class Recorder: NSObject, @unchecked Sendable {
     @MainActor
     func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw StartError.microphoneDenied }
-        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        let alertProblem = await Self.requestAlerts()
         UIDevice.current.isBatteryMonitoringEnabled = true
         let device = "\(Self.modelIdentifier), iOS \(UIDevice.current.systemVersion)"
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             queue.async {
-                done.resume(with: Result { try self.begin(device: device) })
+                done.resume(with: Result { try self.begin(device: device, alertProblem: alertProblem) })
             }
+        }
+    }
+
+    /// Recording works without alerts, so a refusal is only logged. Returns nil if they're allowed.
+    private static func requestAlerts() async -> String? {
+        do {
+            let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            return allowed ? nil : "notifications aren't allowed"
+        } catch {
+            return error.logDescription
         }
     }
 
@@ -125,21 +144,19 @@ final class Recorder: NSObject, @unchecked Sendable {
     private func end(failure: String?) {
         guard state != .idle else { return }
         takeSample()
-        send(.stopped)
         timer?.cancel()
         timer = nil
         tearDownEngine()
-        writer?.finish()
+        active?.writer.finish()
         log(.sessionStopped, failure)
-        writer = nil
-        journal = nil
+        active = nil
         self.failure = failure
-        publish()
-        endBackgroundTask()
+        // Last, because it gives back the background time that saving the files may need.
+        send(.stopped)
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func begin(device: String) throws {
+    private func begin(device: String, alertProblem: String?) throws {
         guard state == .idle else { return }
         defer { publish() }
         try checkFreeSpace()
@@ -147,25 +164,21 @@ final class Recorder: NSObject, @unchecked Sendable {
         try activateSession()
 
         let folder = try SessionStore.create()
-        origin = Clock.now()
-        startedAt = Date()
-        journal = try Journal(url: folder.log)
-        append(LogEntry(t: 0, kind: .sessionStarted, detail: device, date: startedAt))
-        let origin = origin, journal = journal
-        writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }) { kind, detail, gap, seconds in
-            journal?.append(LogEntry(t: Clock.now() - origin, kind: kind, detail: detail, gap: gap, seconds: seconds))
-        }
         route = currentRoute()
         promptStyle = session.promptStyle
         activeCalls = []
         failure = nil
         cancelAlerts()
         do {
+            let origin = SystemClock.now(), journal = try Journal(url: folder.log)
+            journal.append(LogEntry(t: 0, kind: .sessionStarted, detail: device, date: Date()))
+            let writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }, log: journal.append)
+            active = ActiveSession(id: folder.id, journal: journal, writer: writer, origin: origin)
+            if let alertProblem { log(.alertFailed, alertProblem) }
             try startEngine()
         } catch {
-            writer = nil
-            self.journal = nil
-            try? FileManager.default.removeItem(at: folder.url)
+            active = nil
+            try? SessionStore.delete(folder)
             throw error
         }
         send(.started)
@@ -203,13 +216,13 @@ final class Recorder: NSObject, @unchecked Sendable {
     /// Always builds a new engine. Reusing one after a call can leave a tap that is never called again.
     private func startEngine() throws {
         tearDownEngine()
-        guard let writer else { return }
+        guard let writer = active?.writer else { throw StartError.noActiveSession }
         let engine = AVAudioEngine()
         let format = engine.inputNode.outputFormat(forBus: 0)
         // installTap raises an exception that Swift can't catch if there is no input.
         guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInput }
         let number = writer.beginEngine()
-        engine.inputNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.4),
+        engine.inputNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * GapDetector.bufferLength),
                                     format: format) { buffer, time in
             writer.handle(buffer, time: time, engine: number)
         }
@@ -230,7 +243,7 @@ final class Recorder: NSObject, @unchecked Sendable {
             engine.stop()
         }
         engine = nil
-        writer?.closeSegment()
+        active?.writer.closeSegment()
     }
 
     private func startEngine(activating: Bool) {
@@ -238,7 +251,7 @@ final class Recorder: NSObject, @unchecked Sendable {
             if activating { try activateSession() }
             try startEngine()
         } catch {
-            log(.engineStartFailed, SegmentWriter.describe(error))
+            log(.engineStartFailed, error.logDescription)
             send(.engineFailed)
             return
         }
@@ -249,7 +262,7 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     /// Every disruption goes through here. `RecoveryPolicy` decides, and this carries it out.
     private func send(_ event: RecoveryPolicy.Event) {
-        let actions = policy.handle(event, at: Clock.now())
+        let actions = policy.handle(event, at: SystemClock.now())
         publish()
         for action in actions {
             switch action {
@@ -272,8 +285,8 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     private func interruptionBegan(_ reason: String) {
-        guard state != .idle, state != .interrupted else { return }
-        append(LogEntry(t: Clock.now() - origin, kind: .interruptionBegan, detail: reason, calls: activeCallCount))
+        guard let active, state != .interrupted else { return }
+        active.journal.append(.interruptionBegan(at: active.elapsed, reason: reason, calls: activeCallCount))
         send(.interruptionBegan)
         notePromptStyle()
         queue.asyncAfter(deadline: .now() + 1) { [self] in notePromptStyle() }
@@ -302,15 +315,16 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     private func tick() {
-        let now = Clock.now()
-        if now - lastSample >= 60 { takeSample() }
-        guard let status = writer?.status else { return }
+        guard let active else { return }
+        if SystemClock.now() - lastSample >= Sample.interval { takeSample() }
+        let status = active.writer.status
         send(.checked(.init(lastBuffer: status.lastArrival, lastRealAudio: status.lastRealAudio, zeroRun: status.zeroRun,
-                            failedSaves: max(status.failedSaves, journal?.failedWrites ?? 0))))
+                            failedSaves: max(status.failedSaves, active.journal.failedWrites))))
     }
 
     private func takeSample() {
-        lastSample = Clock.now()
+        guard let active else { return }
+        lastSample = SystemClock.now()
         let device = UIDevice.current
         let level = device.batteryLevel
         let thermal = switch ProcessInfo.processInfo.thermalState {
@@ -320,10 +334,10 @@ final class Recorder: NSObject, @unchecked Sendable {
         case .critical: "critical"
         @unknown default: "unknown"
         }
-        append(LogEntry(t: Clock.now() - origin, kind: .sample, sample: Sample(
+        active.journal.append(.sample(Sample(
             battery: level < 0 ? nil : (Double(level) * 100).rounded() / 100,
             charging: device.batteryState == .charging || device.batteryState == .full,
-            memoryBytes: Self.memoryFootprint(), thermal: thermal, input: currentInput(), recording: state == .recording)))
+            memoryBytes: Self.memoryFootprint(), thermal: thermal, input: currentInput(), recording: state == .recording), at: active.elapsed))
     }
 
     private static func memoryFootprint() -> UInt64 {
@@ -429,11 +443,8 @@ final class Recorder: NSObject, @unchecked Sendable {
     // MARK: Logging
 
     private func log(_ kind: LogEntry.Kind, _ detail: String? = nil) {
-        append(LogEntry(t: Clock.now() - origin, kind: kind, detail: detail))
-    }
-
-    private func append(_ entry: LogEntry) {
-        journal?.append(entry)
+        guard let active else { return }
+        active.journal.append(LogEntry(t: active.elapsed, kind: kind, detail: detail))
     }
 
     // MARK: Telling the user, and time to do it
@@ -456,7 +467,10 @@ final class Recorder: NSObject, @unchecked Sendable {
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(
             identifier: id, content: content,
-            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: repeats)))
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: repeats))) { [weak self] error in
+            guard let self, let problem = error?.logDescription else { return }
+            self.queue.async { self.log(.alertFailed, problem) }
+        }
     }
 
     private func cancelAlerts() {
@@ -469,9 +483,9 @@ final class Recorder: NSObject, @unchecked Sendable {
         backgroundLock.lock()
         defer { backgroundLock.unlock() }
         guard backgroundTask == .invalid else { return }
-        let journal = journal, origin = origin
+        let active = active
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "resume recording") { [weak self] in
-            journal?.append(LogEntry(t: Clock.now() - origin, kind: .backgroundTimeExpired))
+            if let active { active.journal.append(LogEntry(t: active.elapsed, kind: .backgroundTimeExpired)) }
             self?.endBackgroundTask()
         }
     }
