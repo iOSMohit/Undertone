@@ -31,16 +31,24 @@ public struct SessionReport: Sendable {
     /// The last line logged before the app was terminated.
     public var lastSignOfLife: Double?
     public var samples: [(t: Double, sample: Sample)]
-    /// Audio in finished files. Includes runs of zeros, because those are written too.
+    /// Audio in finished files, measured from the files themselves when they were given. Includes
+    /// runs of zeros, because those are written too.
     public var writtenSeconds: Double
     public var zeroSeconds: Double
+    /// Finished files, and how many of them can't be opened or are shorter than what was written.
+    /// Nil if the files weren't checked.
+    public var fileCheck: (files: Int, damaged: Int)?
 
     public var lost: Double { gaps.reduce(0) { $0 + $1.duration } }
     public var captured: Double { max(0, elapsed - lost) }
     /// What the files hold beyond what the gap list predicts. Near zero when the gap list is complete.
     public var unaccounted: Double { elapsed - lost + zeroSeconds - writtenSeconds }
 
-    public init(entries: [LogEntry], startedAt: Date? = nil) {
+    /// An encoder works in blocks, so a good file can differ this much from what was written to it.
+    static let fileTolerance = 0.25
+
+    /// `fileLengths` is the real length in seconds of each audio file that could be opened, by name.
+    public init(entries: [LogEntry], startedAt: Date? = nil, fileLengths: [String: Double]? = nil) {
         let start = entries.first { $0.kind == .sessionStarted }
         device = start?.detail
         self.startedAt = startedAt
@@ -62,7 +70,17 @@ public struct SessionReport: Sendable {
         }
         gaps = CauseResolver.resolve(raw, entries: entries)
         zeroSeconds = raw.filter { $0.kind == .zeros }.reduce(0) { $0 + $1.duration }
-        writtenSeconds = entries.filter { $0.kind == .segmentClosed }.compactMap(\.seconds).reduce(0, +)
+        let closed = entries.filter { $0.kind == .segmentClosed }
+        if let fileLengths {
+            let lengths = closed.map { fileLengths[$0.detail ?? ""] ?? 0 }
+            writtenSeconds = lengths.reduce(0, +)
+            let damaged = zip(closed, lengths).filter { entry, length in
+                length == 0 || length < (entry.seconds ?? 0) - Self.fileTolerance
+            }
+            fileCheck = (closed.count, damaged.count)
+        } else {
+            writtenSeconds = closed.compactMap(\.seconds).reduce(0, +)
+        }
 
         samples = entries.compactMap { entry in entry.sample.map { (entry.t, $0) } }
         (battery, batteryNote) = Self.battery(samples)

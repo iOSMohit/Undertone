@@ -86,7 +86,7 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
     private let gap = RawGap(start: 100, end: 160, kind: .missing)
 
     @Test func phoneCall() {
-        let g = cause(gap, [LogEntry(t: 90, kind: .callStarted), LogEntry(t: 100.1, kind: .interruptionBegan),
+        let g = cause(gap, [LogEntry(t: 90, kind: .callStarted), LogEntry(t: 100.1, kind: .interruptionBegan, calls: 1),
                             LogEntry(t: 159, kind: .callEnded), LogEntry(t: 159.5, kind: .interruptionEnded)])
         #expect(g.cause == .phoneCall)
     }
@@ -97,6 +97,24 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         #expect(g.cause == .otherInterruption)
     }
 
+    @Test func aCallWithAnotherOneEndingIsStillACall() {
+        let g = cause(gap, [LogEntry(t: 10, kind: .callStarted), LogEntry(t: 20, kind: .callStarted),
+                            LogEntry(t: 30, kind: .callEnded), LogEntry(t: 100.1, kind: .interruptionBegan, calls: 1)])
+        #expect(g.cause == .phoneCall)
+    }
+
+    @Test func siriAfterACallWhoseEndWasMissedIsSiri() {
+        let g = cause(gap, [LogEntry(t: 10, kind: .callStarted), LogEntry(t: 100.1, kind: .interruptionBegan, calls: 0),
+                            LogEntry(t: 100.6, kind: .promptStyleChanged, detail: "short")])
+        #expect(g.cause == .siri)
+    }
+
+    @Test func aCallMadeThroughSiriIsACall() {
+        let g = cause(gap, [LogEntry(t: 100.1, kind: .interruptionBegan, calls: 0),
+                            LogEntry(t: 100.6, kind: .promptStyleChanged, detail: "short"), LogEntry(t: 106, kind: .callStarted)])
+        #expect(g.cause == .phoneCall)
+    }
+
     @Test func siriNeedsAPromptStyleChange() {
         let g = cause(gap, [LogEntry(t: 100.1, kind: .interruptionBegan),
                             LogEntry(t: 100.6, kind: .promptStyleChanged, detail: "short")])
@@ -104,15 +122,16 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
     }
 
     @Test func airPods() {
-        let on = RouteDetail.make(old: "MicrophoneBuiltIn", new: "BluetoothHFP", reason: "newDeviceAvailable")
-        let off = RouteDetail.make(old: "BluetoothHFP", new: "MicrophoneBuiltIn", reason: "oldDeviceUnavailable")
+        let phone = "MicrophoneBuiltIn to Receiver", airPods = "MicrophoneBuiltIn to BluetoothA2DPOutput"
+        let on = RouteDetail.make(old: phone, new: airPods, reason: "reason 1")
+        let off = RouteDetail.make(old: airPods, new: phone, reason: "reason 2")
         #expect(cause(gap, [LogEntry(t: 99.9, kind: .routeChanged, detail: on)]).cause == .bluetoothConnected)
         #expect(cause(gap, [LogEntry(t: 99.9, kind: .routeChanged, detail: off)]).cause == .bluetoothDisconnected)
     }
 
     @Test func callWithAirPodsKeepsBoth() {
-        let on = RouteDetail.make(old: "MicrophoneBuiltIn", new: "BluetoothHFP", reason: "newDeviceAvailable")
-        let g = cause(gap, [LogEntry(t: 99, kind: .callStarted), LogEntry(t: 100, kind: .interruptionBegan),
+        let on = RouteDetail.make(old: "MicrophoneBuiltIn to Receiver", new: "MicrophoneBuiltIn to BluetoothA2DPOutput", reason: "reason 1")
+        let g = cause(gap, [LogEntry(t: 99, kind: .callStarted), LogEntry(t: 100, kind: .interruptionBegan, calls: 1),
                             LogEntry(t: 120, kind: .routeChanged, detail: on)])
         #expect(g.cause == .phoneCall && g.alsoSeen == [.bluetoothConnected])
     }
@@ -164,7 +183,7 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         let r = SessionReport(entries: [
             LogEntry(t: 0, kind: .sessionStarted, detail: "iPhone"), LogEntry(t: 0.5, kind: .firstBuffer),
             LogEntry(t: 0.5, kind: .segmentOpened, detail: "1"), LogEntry(t: 10, kind: .screenLocked),
-            LogEntry(t: 99, kind: .callStarted), LogEntry(t: 100.5, kind: .interruptionBegan),
+            LogEntry(t: 97, kind: .callStarted), LogEntry(t: 100.5, kind: .interruptionBegan, calls: 1),
             LogEntry(t: 100.5, kind: .segmentClosed, detail: "1", seconds: 100),
             LogEntry(t: 160, kind: .callEnded), LogEntry(t: 160.5, kind: .segmentOpened, detail: "2"),
             LogEntry(t: 160.5, kind: .gap, gap: RawGap(start: 100.5, end: 160.5, kind: .missing)),
@@ -236,6 +255,20 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
             LogEntry(t: 60, kind: .gap, gap: RawGap(start: 0, end: 60, kind: .missing)),
             LogEntry(t: 100, kind: .segmentClosed, detail: "1", seconds: 40), LogEntry(t: 100, kind: .sessionStopped)])
         #expect(r.elapsed == 100 && r.captured == 40 && r.unaccounted == 0)
+    }
+
+    @Test func damagedAudioFilesAreFound() {
+        let entries = [LogEntry(t: 0, kind: .sessionStarted), LogEntry(t: 0, kind: .firstBuffer, seconds: 0),
+                       LogEntry(t: 300, kind: .segmentClosed, detail: "1", seconds: 300),
+                       LogEntry(t: 600, kind: .segmentClosed, detail: "2", seconds: 300),
+                       LogEntry(t: 900, kind: .segmentClosed, detail: "3", seconds: 300), LogEntry(t: 900, kind: .sessionStopped)]
+        let good = SessionReport(entries: entries, fileLengths: ["1": 300.02, "2": 300.02, "3": 299.98])
+        #expect(good.fileCheck?.damaged == 0 && abs(good.unaccounted) < 0.1)
+        // One cut short and one that won't open. The log alone says nothing is missing.
+        let bad = SessionReport(entries: entries, fileLengths: ["1": 300, "2": 120])
+        #expect(bad.fileCheck?.files == 3 && bad.fileCheck?.damaged == 2 && bad.unaccounted == 480)
+        #expect(bad.markdown.contains("| Audio files | 3, 2 damaged, 0:07:00 in total |"))
+        #expect(SessionReport(entries: entries).unaccounted == 0)
     }
 
     @Test func oneBatteryStepInAShortSessionIsNotARate() {

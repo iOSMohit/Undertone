@@ -3,10 +3,11 @@ import CallKit
 import RecorderCore
 import UIKit
 import UserNotifications
+import os
 
 /// Runs one recording session at a time and carries out what `RecoveryPolicy` decides.
 ///
-/// All state below is only touched on `queue`. Audio notifications arrive on other threads, and
+/// All state below is only touched on `queue`, except what has its own lock. Audio notifications arrive on other threads, and
 /// tearing down an AVAudioEngine from inside its own notification can deadlock, so every handler
 /// hops to `queue` first.
 final class Recorder: NSObject, @unchecked Sendable {
@@ -17,7 +18,7 @@ final class Recorder: NSObject, @unchecked Sendable {
         var elapsed = 0.0
         var gapCount = 0
         var gapSeconds = 0.0
-        var input = ""
+        var bluetoothConnected = false
         var startedAt: Date?
         /// How long there has been no audio, if that's happening right now.
         var ongoingGap = 0.0
@@ -53,15 +54,25 @@ final class Recorder: NSObject, @unchecked Sendable {
     private var journal: Journal?
     private var origin = 0.0
     private var startedAt: Date?
-    private var useBluetoothMic = true
 
     private var timer: DispatchSourceTimer?
     private var lastSample = 0.0
     private var rebuildPending = false
     private var activeCalls: Set<UUID> = []
-    private var input = "none"
+    private var route = ""
     private var promptStyle = AVAudioSession.PromptStyle.normal
+    /// What the screen reads. It never waits for `queue`, which iOS can hold up while audio starts.
+    private let published = OSAllocatedUnfairLock<Published>(uncheckedState: Published())
+    /// Has its own lock because iOS takes the time back on the main thread, and expects an answer
+    /// within about a second.
+    private let backgroundLock = NSLock()
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+
+    private struct Published {
+        var snapshot = Snapshot()
+        var origin = 0.0
+        var writer: SegmentWriter?
+    }
 
     override init() {
         super.init()
@@ -72,27 +83,37 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     var snapshot: Snapshot {
-        queue.sync {
-            let status = writer?.status
-            let ongoing = status?.ongoingGap ?? 0
-            return Snapshot(state: state, elapsed: state == .idle ? 0 : Clock.now() - origin,
-                            gapCount: (status?.gapCount ?? 0) + (ongoing > 0 ? 1 : 0),
-                            gapSeconds: (status?.gapSeconds ?? 0) + ongoing,
-                            input: input, startedAt: startedAt, ongoingGap: ongoing, failure: failure)
+        let latest = published.withLockUnchecked { $0 }
+        var snapshot = latest.snapshot
+        guard snapshot.state != .idle else { return snapshot }
+        snapshot.elapsed = Clock.now() - latest.origin
+        if let status = latest.writer?.status {
+            snapshot.ongoingGap = status.ongoingGap
+            snapshot.gapCount = status.gapCount + (status.ongoingGap > 0 ? 1 : 0)
+            snapshot.gapSeconds = status.gapSeconds + status.ongoingGap
         }
+        return snapshot
+    }
+
+    private func publish() {
+        let latest = Published(
+            snapshot: Snapshot(state: state, bluetoothConnected: route.contains("Bluetooth"),
+                               startedAt: startedAt, failure: failure),
+            origin: origin, writer: writer)
+        published.withLockUnchecked { $0 = latest }
     }
 
     // MARK: Start and stop
 
     @MainActor
-    func start(useBluetoothMic: Bool) async throws {
+    func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw StartError.microphoneDenied }
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         UIDevice.current.isBatteryMonitoringEnabled = true
         let device = "\(Self.modelIdentifier), iOS \(UIDevice.current.systemVersion)"
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             queue.async {
-                done.resume(with: Result { try self.begin(useBluetoothMic: useBluetoothMic, device: device) })
+                done.resume(with: Result { try self.begin(device: device) })
             }
         }
     }
@@ -113,29 +134,28 @@ final class Recorder: NSObject, @unchecked Sendable {
         writer = nil
         journal = nil
         self.failure = failure
+        publish()
         endBackgroundTask()
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func begin(useBluetoothMic: Bool, device: String) throws {
+    private func begin(device: String) throws {
         guard state == .idle else { return }
-        self.useBluetoothMic = useBluetoothMic
+        defer { publish() }
         try checkFreeSpace()
         defer { if state == .idle { try? session.setActive(false) } }
-        try configureSession()
-        try session.setActive(true)
+        try activateSession()
 
         let folder = try SessionStore.create()
         origin = Clock.now()
         startedAt = Date()
         journal = try Journal(url: folder.log)
-        append(LogEntry(t: 0, kind: .sessionStarted,
-                        detail: "\(device), Bluetooth microphone \(useBluetoothMic ? "on" : "off")", date: startedAt))
+        append(LogEntry(t: 0, kind: .sessionStarted, detail: device, date: startedAt))
         let origin = origin, journal = journal
         writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }) { kind, detail, gap, seconds in
             journal?.append(LogEntry(t: Clock.now() - origin, kind: kind, detail: detail, gap: gap, seconds: seconds))
         }
-        input = currentInput()
+        route = currentRoute()
         promptStyle = session.promptStyle
         activeCalls = []
         failure = nil
@@ -158,16 +178,24 @@ final class Recorder: NSObject, @unchecked Sendable {
         if free < Self.minimumFreeSpace { throw StartError.storageFull }
     }
 
-    private func configureSession() throws {
+    private func activateSession() throws {
         // `.mixWithOthers`: a session that would silence other apps can't be activated from the
         // background, which is exactly where we are when a call ends with the phone locked.
-        var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothA2DP]
-        if useBluetoothMic { options.insert(.allowBluetoothHFP) }
-        try session.setCategory(.playAndRecord, mode: .default, options: options)
+        // Without `.allowBluetoothHFP`, AirPods can only play sound. The iPhone's microphone keeps recording.
+        try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .allowBluetoothA2DP])
         // A ringing phone shouldn't stop the recording. Answering it still does.
         try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
         // Bigger buffers mean fewer wake-ups, which saves battery. Latency doesn't matter here.
         try? session.setPreferredIOBufferDuration(0.1)
+        try session.setActive(true)
+        useBuiltInMicrophone()
+    }
+
+    /// Wired and USB headsets would otherwise take over the input.
+    private func useBuiltInMicrophone() {
+        guard let current = session.currentRoute.inputs.first, current.portType != .builtInMic,
+              let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else { return }
+        try? session.setPreferredInput(builtIn)
     }
 
     // MARK: Engine
@@ -206,10 +234,7 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     private func startEngine(activating: Bool) {
         do {
-            if activating {
-                try configureSession()
-                try session.setActive(true)
-            }
+            if activating { try activateSession() }
             try startEngine()
         } catch {
             log(.engineStartFailed, SegmentWriter.describe(error))
@@ -223,7 +248,9 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     /// Every disruption goes through here. `RecoveryPolicy` decides, and this carries it out.
     private func send(_ event: RecoveryPolicy.Event) {
-        for action in policy.handle(event, at: Clock.now()) {
+        let actions = policy.handle(event, at: Clock.now())
+        publish()
+        for action in actions {
             switch action {
             case .stopEngine: tearDownEngine()
             case .restartEngine: startEngine(activating: false)
@@ -245,7 +272,7 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     private func interruptionBegan(_ reason: String) {
         guard state != .idle, state != .interrupted else { return }
-        log(.interruptionBegan, reason)
+        append(LogEntry(t: Clock.now() - origin, kind: .interruptionBegan, detail: reason, calls: activeCallCount))
         send(.interruptionBegan)
         notePromptStyle()
         queue.asyncAfter(deadline: .now() + 1) { [self] in notePromptStyle() }
@@ -260,7 +287,7 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     /// Asked for each time, not counted from events, because one can be missed while suspended.
-    private var isCallActive: Bool { calls.calls.contains { !$0.hasEnded } }
+    private var activeCallCount: Int { calls.calls.filter { !$0.hasEnded }.count }
 
     // MARK: Watchdog and sampling
 
@@ -295,7 +322,7 @@ final class Recorder: NSObject, @unchecked Sendable {
         append(LogEntry(t: Clock.now() - origin, kind: .sample, sample: Sample(
             battery: level < 0 ? nil : (Double(level) * 100).rounded() / 100,
             charging: device.batteryState == .charging || device.batteryState == .full,
-            memoryBytes: Self.memoryFootprint(), thermal: thermal, input: input, recording: state == .recording)))
+            memoryBytes: Self.memoryFootprint(), thermal: thermal, input: currentInput(), recording: state == .recording)))
     }
 
     private static func memoryFootprint() -> UInt64 {
@@ -318,40 +345,28 @@ final class Recorder: NSObject, @unchecked Sendable {
     // MARK: Observing the system
 
     private func observe() {
-        if #available(iOS 27, *) {
-            on(AVAudioSession.didBecomeInactiveNotification) { recorder, note in
-                let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
-                guard context?.source == .system else { return }
-                let reason = context?.interruptionContext.map { "reason \($0.reason.rawValue)" } ?? "no reason given"
-                recorder.interruptionBegan(reason)
-            }
-            on(AVAudioSession.resumptionRecommendationNotification) { recorder, note in
-                let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
-                recorder.interruptionEnded(context?.recommendation == .shouldResume ? "should resume" : "should not resume")
-            }
-        } else {
-            on(AVAudioSession.interruptionNotification) { recorder, note in
-                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
-                if raw == AVAudioSession.InterruptionType.began.rawValue {
-                    let reason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
-                    recorder.interruptionBegan(reason.map { "reason \($0)" } ?? "no reason given")
-                } else {
-                    let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                    let resume = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
-                    recorder.interruptionEnded(resume ? "should resume" : "should not resume")
-                }
-            }
+        on(AVAudioSession.didBecomeInactiveNotification) { recorder, note in
+            let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+            guard context?.source == .system else { return }
+            let reason = context?.interruptionContext.map { "reason \($0.reason.rawValue)" } ?? "no reason given"
+            recorder.interruptionBegan(reason)
+        }
+        on(AVAudioSession.resumptionRecommendationNotification) { recorder, note in
+            let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+            recorder.interruptionEnded(context?.recommendation == .shouldResume ? "should resume" : "should not resume")
         }
 
         on(AVAudioSession.routeChangeNotification) { recorder, note in
             guard recorder.state != .idle else { return }
             let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
-            let old = recorder.input
-            recorder.input = recorder.currentInput()
-            recorder.log(.routeChanged, RouteDetail.make(old: old, new: recorder.input, reason: "reason \(reason)"))
+            let old = recorder.route
+            recorder.route = recorder.currentRoute()
+            recorder.log(.routeChanged, RouteDetail.make(old: old, new: recorder.route, reason: "reason \(reason)"))
+            recorder.publish()
+            if recorder.state == .recording { recorder.useBuiltInMicrophone() }
         }
 
-        // The engine stops itself when the input's format changes, for example when AirPods take over.
+        // The engine stops itself when the input's format changes, for example when the audio route changes.
         on(.AVAudioEngineConfigurationChange) { recorder, note in
             guard let engine = recorder.engine, note.object as? AVAudioEngine === engine else { return }
             recorder.log(.engineConfigChanged, engine.isRunning ? "still running" : "stopped")
@@ -374,7 +389,7 @@ final class Recorder: NSObject, @unchecked Sendable {
             guard recorder.state != .idle else { return }
             recorder.log(.appForeground)
             // The last resort: iOS lets an app start recording again once it's on screen.
-            recorder.send(.appOpened(callActive: recorder.isCallActive))
+            recorder.send(.appOpened(callActive: recorder.activeCallCount > 0))
         }
         on(UIApplication.didEnterBackgroundNotification) { recorder, _ in recorder.log(.appBackground) }
         // Only sent on phones with a passcode.
@@ -391,6 +406,10 @@ final class Recorder: NSObject, @unchecked Sendable {
 
     private func currentInput() -> String {
         session.currentRoute.inputs.first?.portType.rawValue ?? "none"
+    }
+
+    private func currentRoute() -> String {
+        "\(currentInput()) to \(session.currentRoute.outputs.first?.portType.rawValue ?? "none")"
     }
 
     private func notePromptStyle() {
@@ -446,16 +465,19 @@ final class Recorder: NSObject, @unchecked Sendable {
     }
 
     private func beginBackgroundTask() {
+        backgroundLock.lock()
+        defer { backgroundLock.unlock() }
         guard backgroundTask == .invalid else { return }
+        let journal = journal, origin = origin
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "resume recording") { [weak self] in
-            self?.queue.sync {
-                self?.log(.backgroundTimeExpired)
-                self?.endBackgroundTask()
-            }
+            journal?.append(LogEntry(t: Clock.now() - origin, kind: .backgroundTimeExpired))
+            self?.endBackgroundTask()
         }
     }
 
     private func endBackgroundTask() {
+        backgroundLock.lock()
+        defer { backgroundLock.unlock() }
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
@@ -470,7 +492,7 @@ extension Recorder: CXCallObserverDelegate {
         if call.hasEnded {
             guard activeCalls.remove(call.uuid) != nil else { return }
             log(.callEnded)
-            send(.callEnded(anotherCallActive: isCallActive))
+            send(.callEnded(anotherCallActive: activeCallCount > 0))
         } else if activeCalls.insert(call.uuid).inserted {
             log(.callStarted, call.isOutgoing ? "outgoing" : "incoming")
         }

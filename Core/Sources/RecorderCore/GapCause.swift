@@ -25,7 +25,8 @@ public struct Gap: Equatable, Sendable {
     public var duration: Double { end - start }
 }
 
-/// Route changes are logged as "old > new | reason", where each side is an input port type.
+/// Route changes are logged as "old > new | reason", where each side is "input to output". AirPods
+/// only ever appear as the output, because the app records with the iPhone's microphone.
 public enum RouteDetail {
     public static func make(old: String, new: String, reason: String) -> String {
         "\(old) > \(new) | \(reason)"
@@ -62,7 +63,9 @@ public enum CauseResolver {
 
             let interrupted = near.contains { $0.kind == .interruptionBegan }
             if interrupted {
-                if callOverlaps(window, entries) {
+                // Counted when the interruption began, so it doesn't depend on having seen every
+                // call start and end. A call can also begin during it, for example through Siri.
+                if near.contains(where: { $0.kind == .callStarted || ($0.kind == .interruptionBegan && ($0.calls ?? 0) > 0) }) {
                     add(.phoneCall)
                 } else if near.contains(where: { $0.kind == .promptStyleChanged && $0.detail != "normal" }) {
                     add(.siri)
@@ -106,17 +109,5 @@ public enum CauseResolver {
             }
         }
         return out
-    }
-
-    private static func callOverlaps(_ window: ClosedRange<Double>, _ entries: [LogEntry]) -> Bool {
-        var openedAt: Double?
-        for entry in entries {
-            if entry.kind == .callStarted, openedAt == nil { openedAt = entry.t }
-            if entry.kind == .callEnded, let start = openedAt {
-                if start <= window.upperBound && entry.t >= window.lowerBound { return true }
-                openedAt = nil
-            }
-        }
-        return openedAt.map { $0 <= window.upperBound } ?? false
     }
 }

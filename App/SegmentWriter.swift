@@ -1,4 +1,5 @@
 import AVFAudio
+import os
 import RecorderCore
 
 /// Takes buffers from the engine's tap, writes them to short .m4a files and feeds the gap detector.
@@ -25,6 +26,13 @@ final class SegmentWriter: @unchecked Sendable {
     private var failedSaves = 0
     private var lastRealAudio: Double?
     private var finished = false
+    /// What the screen reads. It has its own lock, because `lock` is held while writing to disk.
+    private let published = OSAllocatedUnfairLock(initialState: Published())
+
+    private struct Published {
+        var detector = GapDetector()
+        var status = Status(zeroRun: 0, gapCount: 0, gapSeconds: 0, failedSaves: 0, ongoingGap: 0)
+    }
 
     init(folder: URL, toSessionTime: @escaping (Double) -> Double,
          log: @escaping (LogEntry.Kind, String?, RawGap?, Double?) -> Void) {
@@ -44,11 +52,17 @@ final class SegmentWriter: @unchecked Sendable {
     }
 
     var status: Status {
-        lock.withLock {
-            Status(lastArrival: lastArrival, zeroRun: detector.currentZeroRun,
-                   gapCount: gapCount, gapSeconds: gapSeconds, lastRealAudio: lastRealAudio,
-                   failedSaves: failedSaves, ongoingGap: detector.ongoingGap(at: toSessionTime(Clock.now())))
-        }
+        let latest = published.withLock { $0 }
+        var status = latest.status
+        status.ongoingGap = latest.detector.ongoingGap(at: toSessionTime(Clock.now()))
+        return status
+    }
+
+    private func publish() {
+        let latest = Published(detector: detector, status: Status(
+            lastArrival: lastArrival, zeroRun: detector.currentZeroRun, gapCount: gapCount, gapSeconds: gapSeconds,
+            lastRealAudio: lastRealAudio, failedSaves: failedSaves, ongoingGap: 0))
+        published.withLock { $0 = latest }
     }
 
     /// Runs on the tap's thread, which isn't the realtime audio thread, so it can write to disk.
@@ -56,6 +70,7 @@ final class SegmentWriter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !finished, buffer.frameLength > 0 else { return }
+        defer { publish() }
 
         let duration = Double(buffer.frameLength) / buffer.format.sampleRate
         let arrival = Clock.now()
@@ -93,7 +108,7 @@ final class SegmentWriter: @unchecked Sendable {
     }
 
     private func write(_ buffer: AVAudioPCMBuffer) throws {
-        // AirPods and the built-in microphone run at different sample rates, and a file has only one.
+        // The sample rate can change when the audio route does, and a file has only one.
         if let file, file.processingFormat != buffer.format
             || Double(fileFrames) / file.processingFormat.sampleRate >= Self.segmentLength {
             closeFile()

@@ -3,7 +3,6 @@ import RecorderCore
 
 struct RecordView: View {
     let recorder: Recorder
-    @AppStorage("useBluetoothMic") private var useBluetoothMic = true
     @State private var sessions = SessionStore.all()
     @State private var starting = false
     @State private var error: String?
@@ -17,12 +16,8 @@ struct RecordView: View {
                     Section {
                         status(now)
                         button(now)
-                    }
-                    Section {
-                        Toggle("Use the AirPods microphone", isOn: $useBluetoothMic)
-                            .disabled(now.state != .idle)
                     } footer: {
-                        Text("When off, the iPhone's own microphone keeps recording while AirPods connect and disconnect.")
+                        Text("Undertone records with the iPhone's microphone only. AirPods and other headset microphones aren't supported, so keep the iPhone near the sound you want to record.")
                     }
                     Section("Sessions") {
                         if sessions.isEmpty {
@@ -58,7 +53,9 @@ struct RecordView: View {
                 if now.ongoingGap > 0 {
                     Text("No audio for \(now.ongoingGap, specifier: "%.0f") s").foregroundStyle(.red)
                 }
-                Text("Input: \(now.input)").foregroundStyle(.secondary)
+                if now.bluetoothConnected {
+                    Text("Bluetooth audio is connected. Still using the iPhone's microphone.").foregroundStyle(.secondary)
+                }
             }
         }
         .accessibilityElement(children: .combine)
@@ -86,7 +83,7 @@ struct RecordView: View {
     private func start() {
         starting = true
         Task {
-            do { try await recorder.start(useBluetoothMic: useBluetoothMic) } catch { self.error = error.localizedDescription }
+            do { try await recorder.start() } catch { self.error = error.localizedDescription }
             starting = false
         }
     }

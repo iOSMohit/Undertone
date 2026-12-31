@@ -35,9 +35,11 @@ public struct LogEntry: Codable, Equatable, Sendable {
     /// Time of day, on `sessionStarted` and `sessionRecovered`. A session that was cut short can
     /// only be measured by this, because `t` starts again when the phone restarts.
     public var date: Date?
+    /// How many phone calls there were, ringing or answered, on `interruptionBegan`.
+    public var calls: Int?
 
     public init(t: Double, kind: Kind, detail: String? = nil, gap: RawGap? = nil,
-                sample: Sample? = nil, seconds: Double? = nil, date: Date? = nil) {
+                sample: Sample? = nil, seconds: Double? = nil, date: Date? = nil, calls: Int? = nil) {
         self.t = t
         self.kind = kind
         self.detail = detail
@@ -45,6 +47,7 @@ public struct LogEntry: Codable, Equatable, Sendable {
         self.sample = sample
         self.seconds = seconds
         self.date = date
+        self.calls = calls
     }
 }
 

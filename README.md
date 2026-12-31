@@ -2,7 +2,9 @@
 
 An iPhone app that records for hours with the screen locked. It recovers from phone calls, Siri and AirPods connecting or disconnecting, and it measures what that costs: battery per hour, memory over time, and every gap in the recording with its cause.
 
-Requires iOS 18 or later. Built with Xcode 27.
+It records with the iPhone's microphone only. AirPods and headset microphones aren't used.
+
+Requires iOS 27. Built with Xcode 27.
 
 ## Results
 
@@ -22,7 +24,7 @@ Requires iOS 18 or later. Built with Xcode 27.
 | AirPods connected | | | | |
 | AirPods disconnected | | | | |
 
-Phone: iPhone 15 Pro Max, iOS 27.2.1. The two calls, on the current version with the phone locked:
+Phone: iPhone 15 Pro Max, iOS 27.2.1. The two calls, with the phone locked, on commit `628592c`:
 
 | Gap | Recording restarted after the call ended |
 |---|---|
@@ -35,6 +37,7 @@ Known limits:
 
 - **iOS may refuse to give the microphone back after a call while the phone is locked.** Other developers [report this](https://developer.apple.com/forums/thread/813278). The app retries for about 10 seconds, then shows a notification asking you to open it. While recording is paused, another one repeats every five minutes, even if iOS has suspended the app. Everything until then is lost, and is logged as part of the gap.
 - **Audio during an answered call or a Siri request is lost.** iOS gives them the microphone.
+- **AirPods microphones aren't supported.** Switching to them stops the audio engine and changes the sample rate, so the app stays on the iPhone's microphone. The sound suffers if the iPhone is in a bag or pocket.
 - **iOS doesn't tell apps that Siri was the interruption.** The app labels a gap "Siri (inferred)" when no call was active and the system changed its voice prompt style, which it does while Siri is talking. Otherwise the gap says "Other interruption".
 - **Battery readings are coarse.** Since iOS 17, developers report that apps [see the level in 5% steps](https://developer.apple.com/forums/thread/732903). The app times the drop between two steps, so a useful number takes several hours.
 - **If iOS or the user kills the app, recording stops until it is opened again.** Up to five minutes of audio from the unfinished file is lost too. The report counts everything up to the next launch as lost.
@@ -55,13 +58,15 @@ Found during testing:
 |---|---|
 | Call or Siri takes the microphone | Closes the current file, then takes the microphone back when iOS says the interruption is over, the call ends, or the app is opened. |
 | Phone rings, not answered | Asks iOS not to interrupt the recording for this. |
-| AirPods connect or disconnect | Rebuilds the engine in the new sample rate and starts a new file. |
+| AirPods connect or disconnect | Stays on the iPhone's microphone. If iOS stops the engine anyway, rebuilds it and starts a new file. |
 | No audio for 3 s, or only zeros for 10 s | Restarts the engine, waiting longer each time until real audio arrives. Alerts you at the third restart. |
 | Audio can't be saved | Stops, alerts you and shows the reason. Recording won't start with less than 500 MB free. |
 
 **Finding gaps.** Each buffer's capture time is compared with the end of the previous one. A difference over 20 ms is a gap, and so is a second or more of exact zeros. This doesn't depend on iOS announcing anything. Times come from a clock that keeps running while the phone sleeps.
 
-**Naming the cause.** The app logs calls, interruptions, route changes and restarts separately, then matches them to each gap by time. A gap with nothing nearby is reported as "Unknown". Each report also shows how much audio the gap list fails to explain, which should be close to zero.
+**Naming the cause.** The app logs calls, interruptions, route changes and restarts separately, then matches them to each gap by time. A gap with nothing nearby is reported as "Unknown". The number of active calls is logged with each interruption, so call waiting doesn't confuse it.
+
+**Checking the files.** Each report opens every finished audio file and measures its real length. It shows how many are damaged, and how much audio the gap list fails to explain, which should be close to zero.
 
 **Battery and memory.** Sampled once a minute. Memory is `phys_footprint`, the figure iOS uses for its own limit.
 
@@ -75,13 +80,11 @@ Finished sessions open to a report. **Share the report** exports `report.md`, `g
 
 ## Measure it
 
-Unplug the phone for all three runs, and keep the brightness, network and other apps the same.
+Unplug the phone for all three runs, and keep the brightness, network and other apps the same. Note the battery percentage from Settings at the start and end of each one: Settings shows 1% steps, while the app may only see 5%.
 
-1. **Control, 4 hours or more.** Don't record. Leave the phone locked and note the battery percentage from Settings at the start and end. Subtract this from the other runs to get the cost of recording.
-2. **Undisturbed, 4 hours or more.** Record with the phone locked and leave it alone.
+1. **Control, 3 hours or more.** Don't record. Leave the phone locked. Subtract this from the other runs to get the cost of recording. Without it, the battery numbers are for the whole phone.
+2. **Undisturbed, 3 hours or more.** Record with the phone locked and leave it alone.
 3. **Disturbed, 2 hours or more.** Record with the phone locked. Do each event in the second table at least three times, a few minutes apart, without unlocking the phone. Write down the time of each one, so you can check the causes the app reports.
-
-Repeat the AirPods part with **Use the AirPods microphone** turned off to see whether staying on the iPhone's microphone avoids those gaps.
 
 ## Tests
 

@@ -1,4 +1,4 @@
-import Foundation
+import AVFAudio
 import RecorderCore
 
 struct SessionFolder: Identifiable, Hashable {
@@ -48,7 +48,13 @@ enum SessionStore {
     }
 
     static func report(for folder: SessionFolder) -> SessionReport {
-        SessionReport(entries: Journal.read(folder.log), startedAt: folder.startedAt)
+        // The log only knows what was sent to each file. This is what can be played back.
+        var lengths: [String: Double] = [:]
+        for url in folder.audioFiles {
+            guard let file = try? AVAudioFile(forReading: url) else { continue }
+            lengths[url.lastPathComponent] = Double(file.length) / file.processingFormat.sampleRate
+        }
+        return SessionReport(entries: Journal.read(folder.log), startedAt: folder.startedAt, fileLengths: lengths)
     }
 
     /// Writes the report files next to the log and returns everything except the audio.

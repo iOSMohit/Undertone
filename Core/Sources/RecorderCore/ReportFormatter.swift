@@ -26,6 +26,9 @@ extension SessionReport {
         out += "| Audio captured | \(Self.clock(captured)) (\(String(format: "%.2f", share))%) |\n"
         out += "| Gaps | \(gaps.count), \(String(format: "%.1f", lost)) s in total |\n"
         out += "| Audio not explained by the gap list | \(String(format: "%.1f", unaccounted)) s |\n"
+        if let fileCheck {
+            out += "| Audio files | \(fileCheck.files), \(fileCheck.damaged) damaged, \(Self.clock(writtenSeconds)) in total |\n"
+        }
         if let battery {
             out += "| Battery | \(String(format: "%.1f ± %.1f", battery.percentPerHour, battery.uncertainty))% per hour, over \(String(format: "%.1f", battery.hours)) h |\n"
         }
