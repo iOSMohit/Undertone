@@ -8,7 +8,7 @@ Requires iOS 27. Built with Xcode 27.
 
 ## Results
 
-**Calls, Siri and AirPods are tested on an iPhone, most of them only once. Battery and memory over several hours are not measured yet.** Those rows stay empty until the runs below are done.
+**Calls, Siri and AirPods are tested on an iPhone, but only one to three times each. Battery and memory over several hours are not measured yet.** Those rows stay empty until the runs below are done.
 
 | Run | Length | Screen locked | Audio captured | Battery per hour | Peak memory | Memory growth |
 |---|---|---|---|---|---|---|
@@ -20,11 +20,11 @@ Requires iOS 27. Built with Xcode 27.
 |---|---|---|---|---|
 | Call answered | 3 | 3 of 3 | The call plus about 0.6 s | 3 of 3 |
 | Call declined | 1 | Never stopped (unlocked partway) | None | No gap to label |
-| Siri | 1 | Not tested, the phone was unlocked | 13.6 s, the request plus about 0.4 s | 1 of 1 |
-| AirPods connected | 1 | Not tested, the phone was unlocked | 1.9 s | 1 of 1 |
-| AirPods disconnected | 1 | Never stopped | None | No gap to label |
+| Siri | 2 | 1 of 1 | 13.6 s and 14.3 s, the request plus about 0.4 s | 2 of 2 |
+| AirPods connected | 2 | 1 of 1 | 1.9 s and 1.6 s | 2 of 2 |
+| AirPods disconnected | 2 | Never stopped | None | No gap to label |
 
-Phone: iPhone 15 Pro Max, iOS 27.2.1. "Unlocked" means Face ID or the passcode had unlocked it, even though the app stayed in the background. Everything except the first two calls comes from one 7-minute recording on commit `8839a29`. Its three audio files were undamaged, and the gap list explained all but 0.3 s.
+Phone: iPhone 15 Pro Max, iOS 27.2.1. Everything except the first two calls comes from two recordings on commit `8839a29`, 7 and 2.5 minutes long. All five audio files were undamaged, and the gap lists explained all but 0.3 s of each. In the first one the phone was unlocked during Siri and when the AirPods connected, so only the second counts as recovering while locked.
 
 The three answered calls:
 
@@ -48,7 +48,7 @@ Known limits:
 
 Found during testing:
 
-- **Connecting AirPods still costs about 2 seconds,** even though the iPhone's microphone stays in use. Audio stopped for 0.7 s, then the microphone returned only zeros for 1.2 s.
+- **Connecting AirPods still costs about 2 seconds,** even though the iPhone's microphone stays in use. Both times, audio stopped for 0.4 to 0.7 s, then the microphone returned only zeros for 1.2 s.
 - **iOS can suspend the app during a call.** In all three calls above it took back the app's background time after about 31 seconds, and the app was running again when the call ended. Apple doesn't promise this, so a longer call could behave differently.
 - **An earlier version was terminated during a call.** It asked for more background time every five seconds while paused. The app now asks once when a pause starts and once when it recovers, and all three calls since then have passed. That this was the cause is likely but not proven, because there was no crash log.
 
