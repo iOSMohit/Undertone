@@ -26,6 +26,9 @@ final class SegmentWriter: @unchecked Sendable {
     private var failedSaves = 0
     private var lastRealAudio: Double?
     private var finished = false
+    /// Audio is only accepted from this engine. Nil while there is none.
+    private var currentEngine: Int?
+    private var engineCount = 0
     /// What the screen reads. It has its own lock, because `lock` is held while writing to disk.
     private let published = OSAllocatedUnfairLock(initialState: Published())
 
@@ -65,11 +68,20 @@ final class SegmentWriter: @unchecked Sendable {
         published.withLock { $0 = latest }
     }
 
+    /// Returns a number that has to come with every buffer from the new engine.
+    func beginEngine() -> Int {
+        lock.withLock {
+            engineCount += 1
+            currentEngine = engineCount
+            return engineCount
+        }
+    }
+
     /// Runs on the tap's thread, which isn't the realtime audio thread, so it can write to disk.
-    func handle(_ buffer: AVAudioPCMBuffer, time: AVAudioTime) {
+    func handle(_ buffer: AVAudioPCMBuffer, time: AVAudioTime, engine: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard !finished, buffer.frameLength > 0 else { return }
+        guard !finished, engine == currentEngine, buffer.frameLength > 0 else { return }
         defer { publish() }
 
         let duration = Double(buffer.frameLength) / buffer.format.sampleRate
@@ -94,8 +106,12 @@ final class SegmentWriter: @unchecked Sendable {
     }
 
     /// Called whenever the engine goes down, so the file is safe on disk during a long phone call.
+    /// A buffer that is still on its way is ignored, because it would open a new file.
     func closeSegment() {
-        lock.withLock { closeFile() }
+        lock.withLock {
+            currentEngine = nil
+            closeFile()
+        }
     }
 
     func finish() {

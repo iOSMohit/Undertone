@@ -76,7 +76,7 @@ Found during testing:
 2. Run it on your iPhone, then press Stop in Xcode and open the app from the Home Screen. A connected debugger changes the measurements.
 3. Allow the microphone and notifications, tap **Start recording** and lock the phone.
 
-Finished sessions open to a report. **Share the report** exports `report.md`, `gaps.csv`, `samples.csv` and the raw `events.jsonl`. The files are also in the Files app.
+Finished sessions open to a report. **Share the report** exports `report.md`, `gaps.csv`, `samples.csv` and the raw `events.jsonl`. The files are also in the Files app. Swipe left on a session to delete it.
 
 ## Measure it
 

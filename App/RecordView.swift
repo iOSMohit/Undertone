@@ -6,6 +6,7 @@ struct RecordView: View {
     @State private var sessions = SessionStore.all()
     @State private var starting = false
     @State private var error: String?
+    @State private var deleting: SessionFolder?
 
     var body: some View {
         NavigationStack {
@@ -25,6 +26,10 @@ struct RecordView: View {
                         }
                         ForEach(sessions) { session in
                             NavigationLink(value: session) { Text(session.startedAt ?? .now, format: .dateTime) }
+                                .swipeActions(allowsFullSwipe: false) {
+                                    // Not a destructive role, which would hide the row before the answer.
+                                    Button("Delete") { deleting = session }.tint(.red)
+                                }
                         }
                     }
                 }
@@ -33,6 +38,16 @@ struct RecordView: View {
             }
             .navigationTitle("Undertone")
             .navigationDestination(for: SessionFolder.self) { ReportView(folder: $0) }
+            .alert("Delete this recording?", isPresented: .constant(deleting != nil), presenting: deleting) { session in
+                Button("Delete", role: .destructive) {
+                    SessionStore.delete(session)
+                    deleting = nil
+                    reload(recorder.snapshot)
+                }
+                Button("Cancel", role: .cancel) { deleting = nil }
+            } message: { _ in
+                Text("Its audio and report will be removed. This can't be undone.")
+            }
             .alert("Couldn't start recording", isPresented: .constant(error != nil)) {
                 Button("OK") { error = nil }
             } message: {

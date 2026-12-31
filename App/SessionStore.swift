@@ -43,8 +43,13 @@ enum SessionStore {
         return SessionFolder(url: url)
     }
 
+    /// Only the newest session can be unfinished, because this runs before another one can start.
     static func recoverUnfinished() {
-        for folder in all() { Journal.recoverIfNeeded(folder.log) }
+        if let newest = all().first { Journal.recoverIfNeeded(newest.log) }
+    }
+
+    static func delete(_ folder: SessionFolder) {
+        try? FileManager.default.removeItem(at: folder.url)
     }
 
     static func report(for folder: SessionFolder) -> SessionReport {

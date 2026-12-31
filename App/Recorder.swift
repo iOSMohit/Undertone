@@ -208,9 +208,10 @@ final class Recorder: NSObject, @unchecked Sendable {
         let format = engine.inputNode.outputFormat(forBus: 0)
         // installTap raises an exception that Swift can't catch if there is no input.
         guard format.sampleRate > 0, format.channelCount > 0 else { throw StartError.noInput }
+        let number = writer.beginEngine()
         engine.inputNode.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.4),
                                     format: format) { buffer, time in
-            writer.handle(buffer, time: time)
+            writer.handle(buffer, time: time, engine: number)
         }
         engine.prepare()
         do {
