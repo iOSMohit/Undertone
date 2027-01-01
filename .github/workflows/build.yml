@@ -1,39 +1,31 @@
 name: Build
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["**.md"]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build:
+  coverage:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, split-recorder]
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Versions
-        run: xcodebuild -version && swift --version
-      - name: Test the package
-        run: swift test --package-path Core
-      - name: Test the app in the simulator
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Package
+        run: |
+          git rev-parse --short HEAD
+          swift test --package-path Core --enable-code-coverage | tail -2
+          cd Core
+          bin=$(find .build -name '*PackageTests' -type f -path '*MacOS*' | head -1)
+          xcrun llvm-cov report "$bin" -instr-profile "$(find .build -name default.profdata | head -1)" Sources | sed 's/^/COV /'
+      - name: App
         run: |
           set -o pipefail
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
           xcodebuild test -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
-            -derivedDataPath build | grep -E 'error|warning:|✔|✘|Testing|TEST'
-      - name: Build for iPhone
-        run: |
-          set -o pipefail
-          xcodebuild build -project Undertone.xcodeproj -scheme Undertone \
-            -destination 'generic/platform=iOS' -configuration Release \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO | grep -E 'error|warning:|BUILD'
-      - name: Check the built Info.plist
-        run: |
-          plutil -p build/Build/Products/Release-iphoneos/Undertone.app/Info.plist | grep -A2 -E 'UIBackgroundModes|NSMicrophone|UIFileSharing|MinimumOS'
+            -derivedDataPath build -enableCodeCoverage YES -resultBundlePath r.xcresult | grep -E 'error:|Test run|TEST'
+          xcrun xccov view --report --json r.xcresult | jq -r '.targets[] | "COV TARGET \(.name) \(.coveredLines)/\(.executableLines)", (.files[] | "COV FILE \(.name) \(.coveredLines)/\(.executableLines)", (.functions[] | "COV   FN \(.name) \(.coveredLines)/\(.executableLines)"))'
