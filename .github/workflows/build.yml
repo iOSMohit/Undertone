@@ -4,6 +4,9 @@ on:
     inputs:
       ref:
         default: main
+      app:
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -21,6 +24,7 @@ jobs:
           json=$(swift test --package-path Core --show-codecov-path)
           jq -r '.data[0] | (.files[] | "COV FILE \(.filename|split("/")|last) \(.summary.lines.covered)/\(.summary.lines.count) uncovered: \([.segments[] | select(.[3] and .[2]==0) | .[0]] | unique | join(","))")' "$json"
   app:
+    if: inputs.app
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
