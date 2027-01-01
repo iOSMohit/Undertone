@@ -41,6 +41,8 @@ jobs:
           echo "phone=$phone" >> "$GITHUB_ENV"
           time xcrun simctl boot "$phone"
           time xcrun simctl bootstatus "$phone"
+          xcrun simctl install "$phone" build/Build/Products/Debug-iphonesimulator/Undertone.app
+          xcrun simctl privacy "$phone" grant microphone com.iosmohit.Undertone
       - name: Test
         timeout-minutes: 12
         run: |
