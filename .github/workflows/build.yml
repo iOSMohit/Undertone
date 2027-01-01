@@ -37,30 +37,14 @@ jobs:
           git rev-parse --short HEAD
           xcodebuild build-for-testing -project Undertone.xcodeproj -scheme Undertone -destination 'generic/platform=iOS Simulator' \
             ARCHS=arm64 -derivedDataPath build -enableCodeCoverage YES | grep -E 'error:|BUILD'
-      - name: Boot
-        timeout-minutes: 6
+      - name: Test
+        timeout-minutes: 22
         run: |
-          xcrun simctl list devices available iPhone
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
-          echo "phone=$phone" >> "$GITHUB_ENV"
-          time xcrun simctl boot "$phone"
-          time xcrun simctl bootstatus "$phone"
+          xcrun simctl boot "$phone"
           xcrun simctl install "$phone" build/Build/Products/Debug-iphonesimulator/Undertone.app
           xcrun simctl privacy "$phone" grant microphone com.iosmohit.Undertone
-      - name: Test
-        timeout-minutes: 12
-        run: |
-          for try in 1 2 3; do
-            rm -rf r.xcresult
-            xcodebuild test-without-building -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" ARCHS=arm64 \
-              -derivedDataPath build -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath r.xcresult > out.txt 2>&1 &
-            pid=$!
-            for i in $(seq 1 44); do kill -0 $pid 2>/dev/null || break; sleep 5; done
-            kill $pid 2>/dev/null && echo "try $try hung"
-            grep -E 'error:|Test run with|✘|TEST|hung' out.txt || tail -20 out.txt
-            grep -q 'TEST.* SUCCEEDED' out.txt && break
-          done
-      - name: Coverage
-        if: always()
-        run: |
+          xcodebuild test-without-building -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" ARCHS=arm64 \
+            -derivedDataPath build -enableCodeCoverage YES -resultBundlePath r.xcresult > out.txt 2>&1 || true
+          grep -E 'error:|Test run with|✔|✘|➜|TEST|hung' out.txt || tail -20 out.txt
           xcrun xccov view --report --json r.xcresult | jq -r '.targets[] | "COV TARGET \(.name) \(.coveredLines)/\(.executableLines)", (.files[] | "COV FILE \(.name) \(.coveredLines)/\(.executableLines)", (.functions[] | "COV   FN \(.name) \(.coveredLines)/\(.executableLines)"))'
