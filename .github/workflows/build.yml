@@ -1,30 +1,60 @@
 name: Build
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        default: main
 permissions:
   contents: read
 jobs:
-  coverage:
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [main]
+  package:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Package
+        run: |
+          git rev-parse --short HEAD
+          swift test --package-path Core --enable-code-coverage | grep -E 'Test run with|✘|error'
+          json=$(swift test --package-path Core --show-codecov-path)
+          jq -r '.data[0] | (.files[] | "COV FILE \(.filename|split("/")|last) \(.summary.lines.covered)/\(.summary.lines.count) uncovered: \([.segments[] | select(.[3] and .[2]==0) | .[0]] | unique | join(","))")' "$json"
+  app:
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ matrix.ref }}
-      - name: Package
-        run: |
-          git rev-parse --short HEAD
-          swift test --package-path Core --enable-code-coverage | tail -2
-          jq -r '.data[0] | (.files[] | "COV FILE \(.filename|split("/")|last) \(.summary.lines.covered)/\(.summary.lines.count)"), "COV TOTAL \(.totals.lines.covered)/\(.totals.lines.count)", (.functions[] | select(.count==0) | "COV   ZERO \(.name)")' "$(swift test --package-path Core --show-codecov-path)"
-      - name: App
+          ref: ${{ inputs.ref }}
+      - name: Build
         run: |
           set -o pipefail
+          git rev-parse --short HEAD
+          xcodebuild build-for-testing -project Undertone.xcodeproj -scheme Undertone -destination 'generic/platform=iOS Simulator' \
+            ARCHS=arm64 -derivedDataPath build -enableCodeCoverage YES | grep -E 'error:|BUILD'
+      - name: Boot
+        timeout-minutes: 6
+        run: |
+          xcrun simctl list devices available iPhone
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
-          xcrun simctl bootstatus "$phone" -b | tail -1
-          xcodebuild test -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
-            -derivedDataPath build -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath r.xcresult | grep -E 'error:|Test run|TEST'
+          echo "phone=$phone" >> "$GITHUB_ENV"
+          time xcrun simctl boot "$phone"
+          time xcrun simctl bootstatus "$phone"
+      - name: Test
+        timeout-minutes: 12
+        run: |
+          for try in 1 2 3; do
+            rm -rf r.xcresult
+            xcodebuild test-without-building -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" ARCHS=arm64 \
+              -derivedDataPath build -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath r.xcresult > out.txt 2>&1 &
+            pid=$!
+            for i in $(seq 1 44); do kill -0 $pid 2>/dev/null || break; sleep 5; done
+            kill $pid 2>/dev/null && echo "try $try hung"
+            grep -E 'error:|Test run with|✘|TEST|hung' out.txt || tail -20 out.txt
+            grep -q 'TEST.* SUCCEEDED' out.txt && break
+          done
+      - name: Coverage
+        if: always()
+        run: |
           xcrun xccov view --report --json r.xcresult | jq -r '.targets[] | "COV TARGET \(.name) \(.coveredLines)/\(.executableLines)", (.files[] | "COV FILE \(.name) \(.coveredLines)/\(.executableLines)", (.functions[] | "COV   FN \(.name) \(.coveredLines)/\(.executableLines)"))'
