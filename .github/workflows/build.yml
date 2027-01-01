@@ -22,23 +22,12 @@ jobs:
         run: xcodebuild -version && swift --version
       - name: Test the package
         run: swift test --package-path Core
-      - name: Build the app and its tests for the simulator
+      - name: Test the app in the simulator
         run: |
           set -o pipefail
-          xcodebuild build-for-testing -project Undertone.xcodeproj -scheme Undertone \
-            -destination 'generic/platform=iOS Simulator' -derivedDataPath build | grep -E 'error|warning:|BUILD'
-      - name: Start the simulator with the app allowed to use the microphone
-        run: |
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
-          echo "phone=$phone" >> "$GITHUB_ENV"
-          xcrun simctl bootstatus "$phone" -b
-          xcrun simctl install "$phone" build/Build/Products/Debug-iphonesimulator/Undertone.app
-          xcrun simctl privacy "$phone" grant microphone com.iosmohit.Undertone
-      - name: Test the app
-        run: |
-          set -o pipefail
-          xcodebuild test-without-building -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
-            -derivedDataPath build -parallel-testing-enabled NO | grep -E 'error|✔|✘|➜|Testing|TEST'
+          xcodebuild test -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
+            -derivedDataPath build | grep -E 'error|warning:|✔|✘|Testing|TEST'
       - name: Build for iPhone
         run: |
           set -o pipefail
