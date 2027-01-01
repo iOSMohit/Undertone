@@ -117,7 +117,13 @@ final class Recorder: NSObject, @unchecked Sendable {
     func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw StartError.microphoneDenied }
         // Recording works without alerts, so a refusal is only logged.
-        let alertProblem = await UserAlerts.requestPermission()
+        try await startSession(alertProblem: await UserAlerts.requestPermission())
+    }
+
+    /// The part that needs no answers from the user, so tests can run it. `alertProblem` says why
+    /// alerts won't work, if they won't.
+    @MainActor
+    func startSession(alertProblem: String?) async throws {
         UIDevice.current.isBatteryMonitoringEnabled = true
         let device = DeviceReadings.deviceName
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in

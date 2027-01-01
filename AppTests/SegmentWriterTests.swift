@@ -17,7 +17,6 @@ private struct Setup {
     let writer: SegmentWriter
     private let startedAgo: Double
     private let hostStart: Double
-    private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
 
     init(startedAgo: Double = 0) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -27,7 +26,8 @@ private struct Setup {
         writer = SegmentWriter(folder: folder, toSessionTime: { $0 - origin }, log: { [log] in log.entries.append($0) })
     }
 
-    func send(at start: Double, length: Double = 0.4, zeros: Bool = false, engine: Int) {
+    func send(at start: Double, length: Double = 0.4, zeros: Bool = false, sampleRate: Double = 48_000, engine: Int) {
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
         let frames = AVAudioFrameCount(length * format.sampleRate)
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
         buffer.frameLength = frames
@@ -110,6 +110,21 @@ private struct Setup {
         #expect(gaps.count == 1)
         #expect(abs(try #require(gaps.first).duration - 9.6) < 0.5)
         #expect(setup.log.kinds(.segmentClosed).count == 1)
+    }
+
+    @Test func aNewSampleRateStartsANewFile() throws {
+        let setup = try Setup()
+        defer { setup.cleanUp() }
+        let engine = setup.writer.beginEngine()
+        setup.send(at: 0, length: 1, engine: engine)
+        setup.send(at: 1, length: 1, sampleRate: 24_000, engine: engine)
+        setup.writer.closeSegment()
+        let rates = try setup.files().map {
+            try AVAudioFile(forReading: setup.folder.appendingPathComponent($0)).fileFormat.sampleRate
+        }
+        #expect(rates == [48_000, 24_000])
+        #expect(setup.log.kinds(.segmentClosed).map(\.seconds) == [1, 1])
+        #expect(setup.log.kinds(.gap).isEmpty)
     }
 
     @Test func zerosAreSavedButCountAsAGap() throws {

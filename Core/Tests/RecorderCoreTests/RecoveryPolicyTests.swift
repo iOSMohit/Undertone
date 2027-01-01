@@ -8,6 +8,8 @@ private struct Phone {
     /// Whether iOS would let the app have the microphone.
     var microphoneAvailable = true
     var micIsSilent = false
+    /// The engine says it is running but delivers nothing.
+    var engineIsStalled = false
     var retries: [(due: Double, number: Int)] = []
     var alerting = false
     var immediateAlerts = 0
@@ -55,7 +57,7 @@ private struct Phone {
     mutating func run(_ seconds: Double) {
         for _ in 0..<Int((seconds * 10).rounded()) {
             now += 0.1
-            if engineRunning {
+            if engineRunning, !engineIsStalled {
                 lastBuffer = now
                 if micIsSilent { zerosSince = zerosSince ?? now } else { lastReal = now; zerosSince = nil }
             }
@@ -183,6 +185,39 @@ private struct Phone {
         let before = phone.starts.count
         phone.run(20)
         #expect(phone.starts.count == before + 1)
+    }
+
+    @Test func aStalledEngineIsRestartedWithinSeconds() {
+        var phone = Phone()
+        phone.run(20)
+        phone.engineIsStalled = true
+        phone.run(10)
+        #expect(phone.starts.count == 1)
+        #expect(phone.starts[0] <= 30 && phone.immediateAlerts == 0)
+        phone.engineIsStalled = false
+        phone.run(600)
+        #expect(phone.starts.count == 1 && !phone.alerting)
+    }
+
+    @Test func theEndOfAnInterruptionAfterRecoveryIsIgnored() {
+        // The order on a real iPhone: the call ends, recording restarts, then iOS says it's over.
+        var phone = Phone()
+        phone.callBegins()
+        phone.run(60)
+        phone.microphoneAvailable = true
+        phone.send(.callEnded(anotherCallActive: false))
+        phone.run(1)
+        phone.send(.interruptionEnded)
+        phone.send(.appOpened(callActive: false))
+        phone.run(10)
+        #expect(phone.policy.state == .recording && phone.starts.count == 1)
+    }
+
+    @Test func anInterruptionAnnouncedTwiceIsHandledOnce() {
+        var phone = Phone()
+        phone.callBegins()
+        phone.callBegins()
+        #expect(phone.policy.state == .interrupted && phone.backgroundRequests == 1)
     }
 
     @Test func stopsWhenAudioCannotBeSaved() {

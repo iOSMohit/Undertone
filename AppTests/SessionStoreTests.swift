@@ -1,4 +1,4 @@
-import Foundation
+import AVFAudio
 import RecorderCore
 import Testing
 @testable import Undertone
@@ -33,6 +33,31 @@ import Testing
         let folder = try SessionStore.create(at: date(5))
         defer { try? SessionStore.delete(folder) }
         #expect(throws: (any Error).self) { try SessionStore.create(at: date(5)) }
+    }
+
+    @Test func theReportMeasuresTheRealFiles() throws {
+        let folder = try SessionStore.create(at: date(8))
+        defer { try? SessionStore.delete(folder) }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 96_000)!
+        buffer.frameLength = 96_000
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1]
+        do {
+            let file = try AVAudioFile(forWriting: folder.url.appendingPathComponent("0001.m4a"), settings: settings)
+            try file.write(from: buffer)
+        }
+        try Data("not audio".utf8).write(to: folder.url.appendingPathComponent("0002.m4a"))
+        let journal = try Journal(url: folder.log)
+        for entry in [LogEntry(t: 0, kind: .sessionStarted), .firstBuffer(at: 0, captured: 0),
+                      .segmentClosed(at: 2, file: "0001.m4a", length: 2), .segmentClosed(at: 4, file: "0002.m4a", length: 2),
+                      .segmentClosed(at: 6, file: "0003.m4a", length: 2), LogEntry(t: 6, kind: .sessionStopped)] {
+            journal.append(entry)
+        }
+        // One is good, one can't be opened and one is missing. Only the first can be played.
+        let report = try SessionStore.report(for: folder)
+        #expect(report.fileCheck?.files == 3 && report.fileCheck?.damaged == 2)
+        #expect(abs(report.writtenSeconds - 2) < 0.1 && abs(report.unaccounted - 4) < 0.1)
+        #expect(try folder.audioFiles().map(\.lastPathComponent) == ["0001.m4a", "0002.m4a"])
     }
 
     @Test func aMissingLogIsAnErrorNotAnEmptyReport() throws {

@@ -95,6 +95,6 @@ Unplug the phone for all three runs, and keep the brightness, network and other 
 
 `swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, damaged logs, the exported files, and the rules for retries, restarts and alerts.
 
-The app's own tests run in the simulator with **Product > Test** in Xcode. They cover splitting audio into files, failed saves, late audio, and finding, recovering and exporting sessions.
+The app's own tests run in the simulator with **Product > Test** in Xcode. They cover splitting audio into files, failed saves, late audio, and finding, recovering and exporting sessions. One test makes a short real recording and restarts the audio system in the middle. It is skipped until the app has microphone access in the simulator.
 
 Interruptions, the microphone and battery drain can't be tested without a phone.

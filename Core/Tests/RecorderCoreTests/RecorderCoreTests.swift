@@ -149,6 +149,13 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         #expect(reset.cause == .mediaServicesReset && reset.alsoSeen == [.otherInterruption])
     }
 
+    @Test func aRouteThatStaysTheSameIsNotACause() {
+        // iOS announces these during every call.
+        let same = RouteDetail.make(old: "MicrophoneBuiltIn to Receiver", new: "MicrophoneBuiltIn to Receiver", reason: "reason 8")
+        #expect(cause(gap, [LogEntry(t: 101, kind: .routeChanged, detail: same)]).cause == .unknown)
+        #expect(cause(gap, [LogEntry(t: 101, kind: .routeChanged)]).cause == .unknown)
+    }
+
     @Test func zerosThenRestartIsOneGap() {
         let gaps = CauseResolver.resolve([RawGap(start: 10, end: 20, kind: .zeros), RawGap(start: 20, end: 20.4, kind: .missing)],
                                          entries: [LogEntry(t: 20, kind: .watchdogFired)])
@@ -289,6 +296,42 @@ private func feed(_ d: inout GapDetector, from: Double, to: Double, zero: Bool =
         let battery = try #require(r.battery)
         #expect(abs(battery.percentPerHour - 2.5) < 0.001 && abs(battery.uncertainty - 2.5) < 0.001)
         #expect(r.batteryNote != nil)
+    }
+
+    @Test func theReportShowsBatteryAndMemory() {
+        // 5% every 30 minutes for 3 hours, and 2 MB more each hour.
+        let entries = (0...180).map { minute -> LogEntry in
+            let level = 0.9 - 0.05 * Double(minute / 30)
+            return sample(Double(minute) * 60, battery: level, mb: 20 + Double(minute) / 30)
+        }
+        let text = SessionReport(entries: entries).markdown
+        #expect(text.contains("| Battery | 10.0 ± 0.1% per hour, over 2.5 h |"))
+        #expect(text.contains("| Memory | start 20.0 MB, peak 26.0 MB, end 26.0 MB |"))
+        #expect(text.contains("| Memory growth | +2.00 MB per hour |"))
+    }
+
+    @Test func lockedTimeAddsUpAcrossUnlocks() {
+        let r = SessionReport(entries: [
+            LogEntry(t: 0, kind: .sessionStarted), LogEntry(t: 10, kind: .screenLocked),
+            LogEntry(t: 40, kind: .screenUnlocked), LogEntry(t: 40.1, kind: .screenUnlocked),
+            LogEntry(t: 60, kind: .screenLocked), LogEntry(t: 100, kind: .sessionStopped),
+        ])
+        #expect(r.lockedSeconds == 70)
+    }
+
+    @Test func beingKilledBeforeAnyAudioLosesEverything() {
+        let r = SessionReport(entries: [LogEntry(t: 0, kind: .sessionStarted), LogEntry(t: 50, kind: .sessionRecovered)])
+        #expect(r.elapsed == 50 && r.captured == 0 && r.gaps.map(\.cause) == [.appTerminated])
+    }
+
+    @Test func aGapInsideTheLostFileIsNotCountedTwice() {
+        let r = SessionReport(entries: [
+            LogEntry(t: 0, kind: .sessionStarted), .firstBuffer(at: 0, captured: 0), .segmentOpened(at: 0, file: "1"),
+            .gap(RawGap(start: 100, end: 110, kind: .missing), at: 110), .segmentClosed(at: 300, file: "1", length: 290),
+            .segmentOpened(at: 300, file: "2"), .gap(RawGap(start: 320, end: 330, kind: .missing), at: 330),
+            LogEntry(t: 400, kind: .sessionRecovered),
+        ])
+        #expect(r.lost == 110 && r.gaps.count == 2 && abs(r.unaccounted) < 0.001)
     }
 
     @Test func theLoggedStartTimeWins() {
