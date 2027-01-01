@@ -19,13 +19,12 @@ jobs:
         run: |
           git rev-parse --short HEAD
           swift test --package-path Core --enable-code-coverage | tail -2
-          cd Core
-          bin=$(find .build -name '*PackageTests' -type f -path '*MacOS*' | head -1)
-          xcrun llvm-cov report "$bin" -instr-profile "$(find .build -name default.profdata | head -1)" Sources | sed 's/^/COV /'
+          jq -r '.data[0] | (.files[] | "COV FILE \(.filename|split("/")|last) \(.summary.lines.covered)/\(.summary.lines.count)"), "COV TOTAL \(.totals.lines.covered)/\(.totals.lines.count)", (.functions[] | select(.count==0) | "COV   ZERO \(.name)")' "$(swift test --package-path Core --show-codecov-path)"
       - name: App
         run: |
           set -o pipefail
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
+          xcrun simctl bootstatus "$phone" -b | tail -1
           xcodebuild test -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
-            -derivedDataPath build -enableCodeCoverage YES -resultBundlePath r.xcresult | grep -E 'error:|Test run|TEST'
+            -derivedDataPath build -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath r.xcresult | grep -E 'error:|Test run|TEST'
           xcrun xccov view --report --json r.xcresult | jq -r '.targets[] | "COV TARGET \(.name) \(.coveredLines)/\(.executableLines)", (.files[] | "COV FILE \(.name) \(.coveredLines)/\(.executableLines)", (.functions[] | "COV   FN \(.name) \(.coveredLines)/\(.executableLines)"))'
