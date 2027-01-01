@@ -4,6 +4,8 @@ on:
     inputs:
       ref:
         default: main
+      mic:
+        default: 'false'
       app:
         type: boolean
         default: true
@@ -38,13 +40,30 @@ jobs:
           xcodebuild build-for-testing -project Undertone.xcodeproj -scheme Undertone -destination 'generic/platform=iOS Simulator' \
             ARCHS=arm64 -derivedDataPath build -enableCodeCoverage YES | grep -E 'error:|BUILD'
       - name: Test
-        timeout-minutes: 22
+        timeout-minutes: 14
         run: |
+          mkdir out
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
           xcrun simctl boot "$phone"
           xcrun simctl install "$phone" build/Build/Products/Debug-iphonesimulator/Undertone.app
-          xcrun simctl privacy "$phone" grant microphone com.iosmohit.Undertone
+          if [ "${{ inputs.mic }}" = true ]; then xcrun simctl privacy "$phone" grant microphone com.iosmohit.Undertone; fi
           xcodebuild test-without-building -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" ARCHS=arm64 \
-            -derivedDataPath build -enableCodeCoverage YES -resultBundlePath r.xcresult > out.txt 2>&1 || true
-          grep -E 'error:|Test run with|✔|✘|➜|TEST|hung' out.txt || tail -20 out.txt
-          xcrun xccov view --report --json r.xcresult | jq -r '.targets[] | "COV TARGET \(.name) \(.coveredLines)/\(.executableLines)", (.files[] | "COV FILE \(.name) \(.coveredLines)/\(.executableLines)", (.functions[] | "COV   FN \(.name) \(.coveredLines)/\(.executableLines)"))'
+            -derivedDataPath build -enableCodeCoverage YES -parallel-testing-enabled NO -resultBundlePath r.xcresult > out/test.txt 2>&1 &
+          pid=$!
+          for i in $(seq 1 132); do
+            kill -0 $pid 2>/dev/null || break
+            if grep -q 'aSessionRecords.*started' out/test.txt && [ ! -f out/sample.txt ]; then
+              sleep 40; kill -0 $pid 2>/dev/null && sample Undertone 2 -file out/sample.txt || true
+            fi
+            sleep 5
+          done
+          kill $pid 2>/dev/null && echo hung >> out/test.txt || true
+          xcrun xccov view --report --json r.xcresult > out/cov.json || true
+          xcrun simctl shutdown "$phone" &
+          sleep 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 3
+        with:
+          name: result
+          path: out
