@@ -37,7 +37,8 @@ final class BackgroundUploader: NSObject, UploadTransport, @unchecked Sendable {
         lock.withLock { self.session = session }
         session.getAllTasks { [self] all in
             var found: Set<Transfer> = []
-            for task in all where task.state == .running || task.state == .suspended {
+            // Finished ones too: if they are still listed, their result is on its way.
+            for task in all {
                 // Left over from another server's address, or from an older version of the app.
                 guard let transfer = transfer(of: task) else { task.cancel(); continue }
                 found.insert(transfer)
@@ -66,6 +67,10 @@ final class BackgroundUploader: NSObject, UploadTransport, @unchecked Sendable {
 
     func cancel(_ transfer: Transfer) {
         lock.withLock { tasks.removeValue(forKey: transfer) }?.cancel()
+    }
+
+    var sending: Set<Transfer> {
+        lock.withLock { Set(tasks.filter { $0.value.state == .running && $0.value.countOfBytesSent > 0 }.keys) }
     }
 
     /// Call when this uploader is no longer used. Another one can only use the same ID after `done`.

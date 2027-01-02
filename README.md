@@ -90,6 +90,7 @@ Recorder -> Syncer -> UploadQueue (decides)
 | A five-minute file is closed | Adds it to a queue on disk, then hands it to iOS at once, online or not. |
 | There is no network | The background `URLSession` waits for one by itself, for up to seven days at a time. |
 | An upload fails | Tries again after 10 s, 20 s, 40 s and so on, up to an hour, with up to half taken off at random. It never gives up. |
+| The app is opened, or you tap **Try again now** | Cuts the wait short, and hands over again every file that hasn't started sending. iOS can hold back what was handed over in the background. |
 | The server asks for a wait | Waits at least that long, even if you tap **Try again now**. |
 | The server refuses the file (most 4xx errors) | Stops, keeps the file and shows it on the Sync screen. Sending the same file again would get the same answer. |
 | The reply is lost after the server stored the file | Sends it again. The address contains the file's SHA-256, so the server recognises it and keeps one copy. |
@@ -114,7 +115,7 @@ Recorder -> Syncer -> UploadQueue (decides)
 
 ### What it doesn't solve
 
-- **iOS decides when to upload.** It [treats uploads started in the background as optional](https://developer.apple.com/documentation/foundation/downloading-files-in-the-background), which includes everything recorded with the screen locked. They may wait for Wi-Fi or a charger. Developers [report waits of hours or days](https://developer.apple.com/forums/thread/849761) when the battery is the only power.
+- **iOS decides when to upload.** It [treats uploads started in the background as optional](https://developer.apple.com/documentation/foundation/downloading-files-in-the-background), which includes everything recorded with the screen locked. They may wait for Wi-Fi or a charger, or until you open the app. Developers [report waits of hours or days](https://developer.apple.com/forums/thread/849761) when the battery is the only power.
 - **Force quitting the app stops its uploads.** iOS [cancels them and won't relaunch the app](https://developer.apple.com/documentation/foundation/urlsessionconfiguration/background(withidentifier:)). They start again when the app is opened.
 - **The unfinished file isn't uploaded after a crash,** because it can't be played. That is up to five minutes of audio.
 - **An interrupted upload may start from zero.** iOS can resume one only if the server supports [resumable uploads](https://developer.apple.com/documentation/foundation/pausing-and-resuming-uploads), and the test server doesn't. Files are a few megabytes, so little is repeated.

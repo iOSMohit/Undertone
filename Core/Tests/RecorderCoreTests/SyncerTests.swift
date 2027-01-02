@@ -69,6 +69,42 @@ private final class SyncedPhone: @unchecked Sendable {
     }
 }
 
+/// Does nothing by itself, so a test can choose when iOS answers.
+private final class ManualTransport: UploadTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [UploadQueue.Action] = []
+    private var tellUnderWay: (@Sendable (Set<Transfer>) -> Void)?
+    private let sendingAtLaunch: Set<Transfer>
+    private let heldAtLaunch: Set<Transfer>
+    private var known = false
+
+    init(sending: Set<Transfer>, held: Set<Transfer>) {
+        sendingAtLaunch = sending
+        heldAtLaunch = held
+    }
+
+    var log: [UploadQueue.Action] { lock.withLock { calls } }
+    /// Like the real one, it knows nothing about old uploads until iOS has listed them.
+    var sending: Set<Transfer> { lock.withLock { known ? sendingAtLaunch : [] } }
+
+    func connect(finished: @escaping @Sendable (Transfer, UploadOutcome) -> Void,
+                 underWay: @escaping @Sendable (Set<Transfer>) -> Void) {
+        lock.withLock { tellUnderWay = underWay }
+    }
+    func start(_ transfer: Transfer, file: URL, notBefore: Date?) {
+        lock.withLock { calls.append(.start(transfer, notBefore: notBefore)) }
+    }
+    func cancel(_ transfer: Transfer) { lock.withLock { calls.append(.cancel(transfer)) } }
+
+    func listUploads() {
+        let tell = lock.withLock {
+            known = true
+            return tellUnderWay
+        }
+        tell?(sendingAtLaunch.union(heldAtLaunch))
+    }
+}
+
 @Suite struct SyncerTests {
     @Test func filesRecordedOfflineArriveWhenTheServerIsBack() async throws {
         let phone = try SyncedPhone(.offline)
@@ -166,5 +202,35 @@ private final class SyncedPhone: @unchecked Sendable {
         phone.server.mode = .working
         phone.syncer.retryNow(includingRejected: true)
         #expect(try await phone.waits { $0.syncer.status.stored == 1 })
+    }
+
+    @Test func openingTheAppDoesNotDisturbAnUploadFromTheLastLaunch() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = folder.appendingPathComponent("queue.json")
+        let files = ["1", "2", "3"].map { RecordedFile(session: "s", name: $0) }
+        for file in files { try Data("audio".utf8).write(to: folder.appendingPathComponent(file.name)) }
+        var saved = UploadQueue()
+        _ = saved.handle(.added(files.prefix(2).map { Chunk(file: $0, sha256: "hash") }), at: Date())
+        try JSONEncoder().encode(saved.items).write(to: store)
+
+        // iOS is sending the first and holding back the second. The third was never queued.
+        let sent = saved.items[0].transfer, held = saved.items[1].transfer
+        let transport = ManualTransport(sending: [sent], held: [held])
+        let recordings = Recordings(all: { files }, url: { folder.appendingPathComponent($0.name) },
+                                    isComplete: { _ in true }, sha256: { _ in "hash" })
+        let syncer = Syncer(store: store, recordings: recordings, transport: transport)
+        func settle() async { await withCheckedContinuation { done in syncer.whenSaved { done.resume() } } }
+
+        syncer.start()
+        syncer.retryNow(includingRejected: false)
+        await settle()
+        let new = Transfer(chunk: Chunk(file: files[2], sha256: "hash"), attempt: 1)
+        #expect(transport.log == [.start(new, notBefore: nil)])
+        transport.listUploads()
+        await settle()
+        let again = Transfer(chunk: held.chunk, attempt: held.attempt + 1)
+        #expect(transport.log == [.start(new, notBefore: nil), .cancel(held), .start(again, notBefore: nil)])
     }
 }

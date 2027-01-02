@@ -30,6 +30,7 @@ public final class FakeServer: UploadTransport, @unchecked Sendable {
     private var currentMode: Mode
     private var contents: Contents
     private var underWay: Set<Transfer> = []
+    private var travelling: Set<Transfer> = []
     private var finished: (@Sendable (Transfer, UploadOutcome) -> Void)?
 
     public init(storage: URL, mode: Mode = .working, slowness: Double = 10, busyWait: Double = 60,
@@ -62,18 +63,27 @@ public final class FakeServer: UploadTransport, @unchecked Sendable {
         let wait = max(0, notBefore?.timeIntervalSinceNow ?? 0)
         queue.asyncAfter(deadline: .now() + wait) { [self] in
             let travel = mode == .slow ? slowness : 0
+            lock.withLock { if underWay.contains(transfer) { travelling.insert(transfer) } }
             queue.asyncAfter(deadline: .now() + travel) { [self] in arrive(transfer, file) }
         }
     }
 
     public func cancel(_ transfer: Transfer) {
-        lock.withLock { _ = underWay.remove(transfer) }
+        lock.withLock { _ = forget(transfer) }
+    }
+
+    public var sending: Set<Transfer> { lock.withLock { travelling } }
+
+    /// Returns false if it was already forgotten. Call with the lock held.
+    private func forget(_ transfer: Transfer) -> Bool {
+        travelling.remove(transfer)
+        return underWay.remove(transfer) != nil
     }
 
     private func arrive(_ transfer: Transfer, _ file: URL) {
         guard lock.withLock({ underWay.contains(transfer) }) else { return }
         let outcome = receive(transfer.chunk, file)
-        let report = lock.withLock { underWay.remove(transfer) == nil ? nil : finished }
+        let report = lock.withLock { forget(transfer) ? finished : nil }
         report?(transfer, outcome)
     }
 

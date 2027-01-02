@@ -9,6 +9,8 @@ public protocol UploadTransport: AnyObject, Sendable {
                  underWay: @escaping @Sendable (Set<Transfer>) -> Void)
     func start(_ transfer: Transfer, file: URL, notBefore: Date?)
     func cancel(_ transfer: Transfer)
+    /// The uploads that have started sending, as far as is known.
+    var sending: Set<Transfer> { get }
 }
 
 /// What the syncer needs to know about the recordings on this phone.
@@ -56,6 +58,11 @@ public final class Syncer: @unchecked Sendable {
     private var stopped = false
     /// Started since launch, so the list of uploads under way may have missed them.
     private var startedHere: Set<Transfer> = []
+    /// Whether the uploads under way at launch are known. Until then, trying again could cancel one
+    /// that is nearly done.
+    private var caughtUp = false
+    /// Set if the app was opened before that. True if rejected files should be tried too.
+    private var retryWhenCaughtUp: Bool?
     private var storageProblem: String?
     private let lock = NSLock()
     private var published = Status()
@@ -79,7 +86,11 @@ public final class Syncer: @unchecked Sendable {
     public func retryNow(includingRejected: Bool) {
         queue.async {
             if self.uploads == nil { self.load() }
-            self.handle(.retryNow(includingRejected: includingRejected))
+            if self.caughtUp {
+                self.handle(.retryNow(includingRejected: includingRejected, sending: self.transport.sending))
+            } else {
+                self.retryWhenCaughtUp = includingRejected || self.retryWhenCaughtUp == true
+            }
         }
     }
 
@@ -119,7 +130,14 @@ public final class Syncer: @unchecked Sendable {
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 self.handle(.launched(underWay: transfers.union(self.startedHere)))
+                // Those that could start at once don't need starting again.
+                let fresh = (self.uploads?.items ?? []).filter { $0.notBefore == nil }.map(\.transfer)
+                let startedNow = self.startedHere.intersection(fresh)
                 self.startedHere = []
+                self.caughtUp = true
+                guard let includingRejected = self.retryWhenCaughtUp else { return }
+                self.retryWhenCaughtUp = nil
+                self.handle(.retryNow(includingRejected: includingRejected, sending: self.transport.sending.union(startedNow)))
             }
         })
         add(recordings.all())

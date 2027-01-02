@@ -11,6 +11,10 @@ private struct Uploads {
     var queue = UploadQueue(jitter: { 0 })
     var now = Date(timeIntervalSince1970: 1_000_000)
 
+    mutating func retryNow(includingRejected: Bool = false, sending: Set<Transfer> = []) -> [UploadQueue.Action] {
+        send(.retryNow(includingRejected: includingRejected, sending: sending))
+    }
+
     mutating func send(_ event: UploadQueue.Event) -> [UploadQueue.Action] { queue.handle(event, at: now) }
 
     /// Fails the current attempt and returns how long the next one waits.
@@ -50,7 +54,7 @@ private struct Uploads {
         var uploads = Uploads()
         _ = uploads.send(.added([chunk(1)]))
         #expect(uploads.fail(.failed("busy", retryAfter: 300)) == 300)
-        #expect(uploads.send(.retryNow(includingRejected: true)).isEmpty)
+        #expect(uploads.retryNow(includingRejected: true).isEmpty)
         #expect(uploads.fail(.failed("busy", retryAfter: 1)) == 20)
         #expect(uploads.fail(.failed("busy", retryAfter: 1e9)) == UploadQueue.longestWait)
     }
@@ -58,14 +62,22 @@ private struct Uploads {
     @Test func openingTheAppCutsAWaitShort() {
         var uploads = Uploads()
         _ = uploads.send(.added([chunk(1)]))
-        #expect(uploads.send(.retryNow(includingRejected: false)).isEmpty) // Already under way.
         _ = uploads.fail()
         let waiting = uploads.queue.items[0].transfer
         let next = Transfer(chunk: chunk(1), attempt: waiting.attempt + 1)
-        #expect(uploads.send(.retryNow(includingRejected: false)) == [.cancel(waiting), .start(next, notBefore: nil)])
+        #expect(uploads.retryNow() == [.cancel(waiting), .start(next, notBefore: nil)])
         // The cancelled attempt reports back, and that changes nothing.
         #expect(uploads.send(.finished(waiting, .failed("cancelled"))).isEmpty)
         #expect(uploads.fail() == 20)
+    }
+
+    @Test func openingTheAppHandsOverAgainWhatHasNotStartedSending() {
+        var uploads = Uploads()
+        _ = uploads.send(.added([chunk(1), chunk(2)]))
+        let first = uploads.queue.items[0].transfer, second = uploads.queue.items[1].transfer
+        #expect(uploads.retryNow(sending: [first])
+            == [.cancel(second), .start(Transfer(chunk: chunk(2), attempt: second.attempt + 1), notBefore: nil)])
+        #expect(uploads.queue.items.map(\.failures) == [0, 0])
     }
 
     @Test func aRejectedFileWaitsForTheUser() {
@@ -74,8 +86,8 @@ private struct Uploads {
         #expect(uploads.fail(.rejected("server error 400")) == nil)
         #expect(uploads.queue.items[0].state == .rejected)
         #expect(uploads.send(.launched(underWay: [])).isEmpty)
-        #expect(uploads.send(.retryNow(includingRejected: false)).isEmpty)
-        #expect(uploads.send(.retryNow(includingRejected: true)).count == 1)
+        #expect(uploads.retryNow().isEmpty)
+        #expect(uploads.retryNow(includingRejected: true).count == 1)
     }
 
     @Test func aLaunchRestartsOnlyWhatIsNoLongerUnderWay() {
@@ -112,6 +124,31 @@ private struct Uploads {
         #expect(uploads.send(.finished(second, .stored)).isEmpty)
         #expect(uploads.send(.finished(second, .failed("cancelled"))).isEmpty)
         #expect(uploads.queue.items.map(\.state) == [.stored])
+    }
+
+    @Test func aFailureReportedLateAtLaunchStillWaits() {
+        var uploads = Uploads()
+        _ = uploads.send(.added([chunk(1)]))
+        for failures in 1...5 {
+            let reported = uploads.queue.items[0].transfer
+            _ = uploads.send(.launched(underWay: []))
+            let replacement = uploads.queue.items[0].transfer
+            let actions = uploads.send(.finished(reported, .failed("busy", retryAfter: 300)))
+            #expect(actions == [.cancel(replacement), .start(uploads.queue.items[0].transfer,
+                                                             notBefore: uploads.now.addingTimeInterval(300))])
+            #expect(uploads.queue.items[0].failures == failures)
+            #expect(uploads.send(.finished(reported, .failed("busy"))).isEmpty) // Counted once.
+        }
+    }
+
+    @Test func aRefusalReportedLateAtLaunchStopsTheRepeat() {
+        var uploads = Uploads()
+        _ = uploads.send(.added([chunk(1)]))
+        let reported = uploads.queue.items[0].transfer
+        _ = uploads.send(.launched(underWay: []))
+        let replacement = uploads.queue.items[0].transfer
+        #expect(uploads.send(.finished(reported, .rejected("no"))) == [.cancel(replacement)])
+        #expect(uploads.queue.items[0].state == .rejected)
     }
 
     @Test func aForceQuitIsNotAFailure() {

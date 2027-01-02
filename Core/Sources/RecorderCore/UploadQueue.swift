@@ -102,6 +102,9 @@ public struct UploadQueue: Sendable {
         /// Whether `notBefore` came from the server, which means it mustn't be cut short.
         public fileprivate(set) var serverAskedToWait = false
         public fileprivate(set) var lastProblem: String?
+        /// The attempt that the last launch gave up on, because iOS no longer listed it. Its result may
+        /// still be on its way.
+        fileprivate var replacedAtLaunch: Int?
 
         public var transfer: Transfer { Transfer(chunk: chunk, attempt: attempt) }
     }
@@ -111,8 +114,9 @@ public struct UploadQueue: Sendable {
         /// Sent once at launch, with the attempts that are still under way.
         case launched(underWay: Set<Transfer>)
         case finished(Transfer, UploadOutcome)
-        /// The app was opened, or the user tapped the button, which also tries rejected files.
-        case retryNow(includingRejected: Bool)
+        /// The app was opened, or the user tapped the button, which also tries rejected files. Uploads
+        /// that are already `sending` are left alone.
+        case retryNow(includingRejected: Bool, sending: Set<Transfer>)
         /// The files were deleted from the phone.
         case removed([Chunk])
     }
@@ -150,8 +154,8 @@ public struct UploadQueue: Sendable {
         case .finished(let transfer, let outcome):
             guard let index = items.firstIndex(where: { $0.chunk == transfer.chunk }) else { return [] }
             return finished(index, transfer, outcome, now)
-        case .retryNow(let includingRejected):
-            return items.indices.flatMap { retryNow($0, includingRejected, now) }
+        case .retryNow(let includingRejected, let sending):
+            return items.indices.flatMap { retryNow($0, includingRejected, sending, now) }
         case .removed(let chunks):
             let gone = Set(chunks)
             let cancelled = items.filter { gone.contains($0.chunk) && $0.state == .pending }
@@ -166,7 +170,9 @@ public struct UploadQueue: Sendable {
         for index in items.indices where items[index].state == .pending && !underWay.contains(items[index].transfer) {
             // The date was saved using the time of day, which the user can change.
             let latest = now.addingTimeInterval(Self.longestWait)
+            let lost = items[index].attempt
             actions.append(start(index, notBefore: items[index].notBefore.map { min($0, latest) }))
+            items[index].replacedAtLaunch = lost
         }
         return actions
     }
@@ -181,9 +187,18 @@ public struct UploadQueue: Sendable {
             items[index].lastProblem = nil
             return current.state == .pending && current.attempt != transfer.attempt ? [.cancel(current.transfer)] : []
         }
-        // A failure only matters if it is the latest attempt.
-        guard current.state == .pending, current.attempt == transfer.attempt else { return [] }
+        guard current.state == .pending else { return [] }
+        if current.attempt == transfer.attempt { return failed(index, outcome, now) }
+        // iOS can report a failure just after a launch has replaced that attempt. It still counts, or
+        // every relaunch would skip the wait.
+        if current.replacedAtLaunch == transfer.attempt, outcome != .interrupted {
+            return [.cancel(current.transfer)] + failed(index, outcome, now)
+        }
+        // Any other old attempt was given up on deliberately.
+        return []
+    }
 
+    private mutating func failed(_ index: Int, _ outcome: UploadOutcome, _ now: Date) -> [Action] {
         switch outcome {
         case .stored:
             return []
@@ -206,7 +221,9 @@ public struct UploadQueue: Sendable {
         }
     }
 
-    private mutating func retryNow(_ index: Int, _ includingRejected: Bool, _ now: Date) -> [Action] {
+    /// Also restarts uploads that were never tried. iOS can hold back what is handed over in the
+    /// background, so handing it over while the app is open gives it a better chance.
+    private mutating func retryNow(_ index: Int, _ includingRejected: Bool, _ sending: Set<Transfer>, _ now: Date) -> [Action] {
         let item = items[index]
         switch item.state {
         case .stored:
@@ -214,7 +231,8 @@ public struct UploadQueue: Sendable {
         case .rejected:
             return includingRejected ? [start(index, notBefore: nil)] : []
         case .pending:
-            guard let wait = item.notBefore, wait > now, !item.serverAskedToWait else { return [] }
+            let mustWait = item.serverAskedToWait && item.notBefore.map { $0 > now } == true
+            guard !mustWait, !sending.contains(item.transfer) else { return [] }
             return [.cancel(item.transfer), start(index, notBefore: nil)]
         }
     }
@@ -223,6 +241,7 @@ public struct UploadQueue: Sendable {
     private mutating func start(_ index: Int, notBefore: Date?, serverAsked: Bool? = nil) -> Action {
         items[index].state = .pending
         items[index].attempt += 1
+        items[index].replacedAtLaunch = nil
         items[index].serverAskedToWait = notBefore != nil && (serverAsked ?? items[index].serverAskedToWait)
         items[index].notBefore = notBefore
         return .start(items[index].transfer, notBefore: notBefore)
