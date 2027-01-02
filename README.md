@@ -108,7 +108,7 @@ Recorder -> Syncer -> UploadQueue (decides)
 |---|---|
 | Queue, backoff and duplicate rules | Package tests |
 | Picking up after the app is killed while offline, slow, failing, busy or losing replies | Package tests, with real files and the fake server. Killing is simulated by throwing away everything in memory. |
-| Sending a file, and a repeat of it, through a background `URLSession` | **Not confirmed yet.** There is a simulator test for it, which uses `Tools/upload_server.py`. |
+| Sending a file, and a repeat of it, through a background `URLSession` | One simulator test, against `Tools/upload_server.py` |
 | Uploads continuing with the app suspended or killed | **Not tested yet. It needs an iPhone.** |
 | Battery cost of uploading | **Not measured yet** |
 

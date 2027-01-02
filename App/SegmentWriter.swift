@@ -149,7 +149,9 @@ final class SegmentWriter: @unchecked Sendable {
     private func closeFile() {
         guard let file else { return }
         let seconds = Double(fileFrames) / file.processingFormat.sampleRate
-        self.file = nil // AVAudioFile finalises the file when it is released.
+        // Releasing it isn't enough: this function still holds it, and it can't be played until it is closed.
+        file.close()
+        self.file = nil
         log(.segmentClosed(at: sessionTime, file: fileName, length: seconds))
         fileFinished(folder.appendingPathComponent(fileName))
     }
