@@ -1,6 +1,6 @@
 # Undertone
 
-An iPhone app that records for hours with the screen locked. It recovers from phone calls, Siri and AirPods connecting or disconnecting, and it measures what that costs: battery per hour, memory over time, and every gap in the recording with its cause.
+An iPhone app that records for hours with the screen locked. It recovers from phone calls, Siri and AirPods connecting or disconnecting, and it measures what that costs: battery per hour, memory over time, and every gap in the recording with its cause. It can also [upload the recordings](#sync), offline-first.
 
 It records with the iPhone's microphone only. AirPods and headset microphones aren't used.
 
@@ -75,6 +75,58 @@ Found during testing:
 
 **Battery and memory.** Sampled once a minute. Memory is `phys_footprint`, the figure iOS uses for its own limit.
 
+## Sync
+
+Finished files can be uploaded to a server, offline-first: recording never waits for a network, and every file is queued on the phone until the server confirms it. It is off until you choose a server on the **Sync** screen. There is no real backend, so you can choose a fake server inside the app, or run the small one in `Tools`.
+
+```
+Recorder -> Syncer -> UploadQueue (decides)
+               |
+               +----> UploadTransport: BackgroundUploader (URLSession) or FakeServer
+```
+
+| What happens | What the app does |
+|---|---|
+| A five-minute file is closed | Adds it to a queue on disk, then hands it to iOS at once, online or not. |
+| There is no network | The background `URLSession` waits for one by itself, for up to seven days at a time. |
+| An upload fails | Tries again after 10 s, 20 s, 40 s and so on, up to an hour, with up to half taken off at random. It never gives up. |
+| The app is opened, or you tap **Try again now** | Cuts the wait short, and hands over again every file that hasn't started sending. iOS can hold back what was handed over in the background. |
+| The server asks for a wait | Waits at least that long, even if you tap **Try again now**. |
+| The server refuses the file (most 4xx errors) | Stops, keeps the file and shows it on the Sync screen. Sending the same file again would get the same answer. |
+| The reply is lost after the server stored the file | Sends it again. The address contains the file's SHA-256, so the server recognises it and keeps one copy. |
+| Something else answers 200, such as a Wi-Fi login page | Doesn't count. The server has to send back the hash of what it stored. |
+| The app is killed | On the next launch, compares the queue with the uploads iOS still has and with the recordings on the phone, and starts whatever is missing. |
+| The queue file is damaged | Sets it aside and rebuilds it from the recordings. Files are sent again, and the server ignores the repeats. |
+| A recording is deleted | Cancels its uploads. Copies already on the server stay there. |
+
+**No timers.** A retry is given to iOS straight away with an `earliestBeginDate`. A timer in the app would stop when the app is suspended.
+
+**Only decisions in the queue.** `UploadQueue` has no iOS, files or network in it, like `RecoveryPolicy`. `Syncer` saves every change before acting on it.
+
+### What has been checked
+
+| | Checked by |
+|---|---|
+| Queue, backoff and duplicate rules | Package tests |
+| Picking up after the app is killed while offline, slow, failing, busy or losing replies | Package tests, with real files and the fake server. Killing is simulated by throwing away everything in memory. |
+| Sending a file, and a repeat of it, through a background `URLSession` | One simulator test, against `Tools/upload_server.py` |
+| Uploads continuing with the app suspended or killed | **Not tested yet. It needs an iPhone.** |
+| Battery cost of uploading | **Not measured yet** |
+
+### What it doesn't solve
+
+- **iOS decides when to upload.** It [treats uploads started in the background as optional](https://developer.apple.com/documentation/foundation/downloading-files-in-the-background), which includes everything recorded with the screen locked. They may wait for Wi-Fi or a charger, or until you open the app. Developers [report waits of hours or days](https://developer.apple.com/forums/thread/849761) when the battery is the only power.
+- **Force quitting the app stops its uploads.** iOS [cancels them and won't relaunch the app](https://developer.apple.com/documentation/foundation/urlsessionconfiguration/background(withidentifier:)). They start again when the app is opened.
+- **The unfinished file isn't uploaded after a crash,** because it can't be played. That is up to five minutes of audio.
+- **An interrupted upload may start from zero.** iOS can resume one only if the server supports [resumable uploads](https://developer.apple.com/documentation/foundation/pausing-and-resuming-uploads), and the test server doesn't. Files are a few megabytes, so little is repeated.
+- **Only audio is uploaded,** not the log or the report. There are no accounts or sign-in, and no setting for Wi-Fi only.
+
+### Try it
+
+**Fake server:** choose it on the Sync screen, pick a behaviour such as Offline, and record. Then kill the app, open it again and watch the files arrive. It runs inside the app, so it can't show background uploads.
+
+**Background uploads:** run `python3 Tools/upload_server.py` on a Mac on the same Wi-Fi, and enter `http://<your-mac>.local:8080` in the app. `--help` lists ways to make it slow, busy or unreliable. It has no password, so use it only on a network you trust.
+
 ## Run it
 
 1. Open `Undertone.xcodeproj` and choose your team under Signing & Capabilities. Change the bundle identifier if Xcode says it is taken.
@@ -93,8 +145,8 @@ Unplug the phone for all three runs, and keep the brightness, network and other 
 
 ## Tests
 
-`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, damaged logs, the exported files, and the rules for retries, restarts and alerts.
+`swift test --package-path Core` covers gap detection, cause matching, the battery and memory calculations, recovery of a log cut off by a crash, damaged logs, the exported files, and the rules for retries, restarts and alerts. It also covers the upload queue and its recovery after a crash.
 
-The app's own tests run in the simulator with **Product > Test** in Xcode. They cover splitting audio into files, failed saves, late audio, and finding, recovering and exporting sessions.
+The app's own tests run in the simulator with **Product > Test** in Xcode. They cover splitting audio into files, failed saves, late audio, finding, recovering and exporting sessions, and reading a server's answers. One test needs `Tools/upload_server.py` running and its address in `TEST_RUNNER_UPLOAD_SERVER`, and is skipped without it.
 
 Interruptions, the microphone and battery drain can't be tested without a phone.

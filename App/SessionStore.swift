@@ -62,6 +62,10 @@ enum SessionStore {
         }
     }
 
+    static func url(session: SessionFolder.ID, file: String) -> URL {
+        root.appendingPathComponent(session, isDirectory: true).appendingPathComponent(file)
+    }
+
     static func delete(_ folder: SessionFolder) throws {
         try FileManager.default.removeItem(at: folder.url)
     }

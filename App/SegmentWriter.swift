@@ -27,6 +27,8 @@ final class SegmentWriter: @unchecked Sendable {
 
     private let folder: URL
     private let log: (LogEntry) -> Void
+    /// Called with each file that is safe on disk, on whatever thread closed it.
+    private let fileFinished: (URL) -> Void
     private let toSessionTime: (Double) -> Double
     private let lock = NSLock()
 
@@ -42,10 +44,12 @@ final class SegmentWriter: @unchecked Sendable {
     /// A copy of `current` with its own lock, because `lock` is held while writing to disk.
     private let published = OSAllocatedUnfairLock(initialState: Status())
 
-    init(folder: URL, toSessionTime: @escaping (Double) -> Double, log: @escaping (LogEntry) -> Void) {
+    init(folder: URL, toSessionTime: @escaping (Double) -> Double, log: @escaping (LogEntry) -> Void,
+         fileFinished: @escaping (URL) -> Void = { _ in }) {
         self.folder = folder
         self.toSessionTime = toSessionTime
         self.log = log
+        self.fileFinished = fileFinished
     }
 
     var status: Status { published.withLock { $0 } }
@@ -145,8 +149,11 @@ final class SegmentWriter: @unchecked Sendable {
     private func closeFile() {
         guard let file else { return }
         let seconds = Double(fileFrames) / file.processingFormat.sampleRate
-        self.file = nil // AVAudioFile finalises the file when it is released.
+        // Releasing it isn't enough: this function still holds it, and it can't be played until it is closed.
+        file.close()
+        self.file = nil
         log(.segmentClosed(at: sessionTime, file: fileName, length: seconds))
+        fileFinished(folder.appendingPathComponent(fileName))
     }
 
     private func record(_ gaps: [RawGap]) {
