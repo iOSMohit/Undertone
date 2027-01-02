@@ -55,6 +55,25 @@ private struct Setup {
         #expect(abs(Double(file.length) / file.processingFormat.sampleRate - 300) < 0.25)
     }
 
+    @Test func aFileIsReportedOnlyOnceItCanBePlayed() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var reported: [(name: String, length: AVAudioFramePosition?)] = []
+        let writer = SegmentWriter(folder: folder, toSessionTime: { $0 }, log: { _ in }) { url in
+            reported.append((url.lastPathComponent, try? AVAudioFile(forReading: url).length))
+        }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000)!
+        buffer.frameLength = 48_000
+        writer.handle(buffer, time: AVAudioTime(hostTime: mach_absolute_time()), engine: writer.beginEngine())
+        #expect(reported.isEmpty)
+        #expect((try? AVAudioFile(forReading: folder.appendingPathComponent("0001.m4a"))) == nil)
+        writer.finish()
+        #expect(reported.map(\.name) == ["0001.m4a"])
+        #expect((reported.first?.length ?? 0) > 40_000)
+    }
+
     @Test func audioThatCannotBeSavedIsAGap() throws {
         let setup = try Setup()
         defer { setup.cleanUp() }

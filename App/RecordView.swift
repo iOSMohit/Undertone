@@ -3,10 +3,16 @@ import RecorderCore
 
 struct RecordView: View {
     let recorder: Recorder
+    let sync: Sync
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sessions: [SessionFolder] = []
     @State private var starting = false
     @State private var problem: Problem?
     @State private var deleting: SessionFolder?
+
+    private static let recoverOnce: Void = SessionStore.recoverUnfinished()
+
+    private enum Screen { case sync }
 
     private struct Problem {
         let title: String
@@ -25,6 +31,7 @@ struct RecordView: View {
                     } footer: {
                         Text("Undertone records with the iPhone's microphone only. AirPods and other headset microphones aren't supported, so keep the iPhone near the sound you want to record.")
                     }
+                    Section { NavigationLink("Sync", value: Screen.sync) }
                     Section("Sessions") {
                         if sessions.isEmpty {
                             Text("Finished recordings appear here with their report.").foregroundStyle(.secondary)
@@ -39,15 +46,24 @@ struct RecordView: View {
                     }
                 }
                 .onChange(of: now.state == .idle) { reload(now) }
-                .onAppear { reload(now) }
+                .onAppear {
+                    // Closes the log of any session that was cut short. It waits for a screen because
+                    // iOS can launch the app for an upload, and the recording isn't noticed as
+                    // missing until the user opens the app. Nothing can start recording before this.
+                    _ = Self.recoverOnce
+                    reload(now)
+                }
             }
+            .onChange(of: scenePhase) { if scenePhase == .active { sync.appOpened() } }
             .navigationTitle("Undertone")
+            .navigationDestination(for: Screen.self) { _ in SyncView(sync: sync) }
             .navigationDestination(for: SessionFolder.self) { ReportView(folder: $0) }
             .alert("Delete this recording?", isPresented: .constant(deleting != nil), presenting: deleting) { session in
                 Button("Delete", role: .destructive) {
                     deleting = nil
                     do {
                         try SessionStore.delete(session)
+                        sync.recordingDeleted()
                     } catch {
                         problem = Problem(title: "Couldn't delete the recording", message: error.localizedDescription)
                     }

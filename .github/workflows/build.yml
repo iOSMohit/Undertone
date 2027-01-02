@@ -23,8 +23,13 @@ jobs:
       - name: Test the package
         run: swift test --package-path Core
       - name: Test the app in the simulator
+        env:
+          # xcodebuild passes this to the tests as UPLOAD_SERVER.
+          TEST_RUNNER_UPLOAD_SERVER: http://localhost:8080
         run: |
           set -o pipefail
+          python3 Tools/upload_server.py --folder "$RUNNER_TEMP/uploads" > "$RUNNER_TEMP/server.log" 2>&1 &
+          trap 'cat "$RUNNER_TEMP/server.log"' EXIT
           phone=$(xcrun simctl list devices available iPhone | grep -oE '[0-9A-F-]{36}' | head -1)
           xcodebuild test -project Undertone.xcodeproj -scheme Undertone -destination "id=$phone" \
             -derivedDataPath build | grep -E 'error|warning:|✔|✘|Testing|TEST'

@@ -47,6 +47,8 @@ final class Recorder: NSObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "recorder")
     private let session = AVAudioSession.sharedInstance()
     private let calls = CXCallObserver()
+    private let fileFinished: @Sendable (URL) -> Void
+    private var hasBeenOpened = false
 
     private var policy = RecoveryPolicy()
     private var state: State { policy.state }
@@ -84,10 +86,9 @@ final class Recorder: NSObject, @unchecked Sendable {
         var active: ActiveSession?
     }
 
-    override init() {
+    init(fileFinished: @escaping @Sendable (URL) -> Void = { _ in }) {
+        self.fileFinished = fileFinished
         super.init()
-        // If the app was killed while paused, its alert is still repeating.
-        cancelAlerts()
         calls.setDelegate(self, queue: queue)
         observe()
     }
@@ -172,7 +173,8 @@ final class Recorder: NSObject, @unchecked Sendable {
         do {
             let origin = SystemClock.now(), journal = try Journal(url: folder.log)
             journal.append(LogEntry(t: 0, kind: .sessionStarted, detail: device, date: Date()))
-            let writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }, log: journal.append)
+            let writer = SegmentWriter(folder: folder.url, toSessionTime: { $0 - origin }, log: journal.append,
+                                       fileFinished: fileFinished)
             active = ActiveSession(id: folder.id, journal: journal, writer: writer, origin: origin)
             if let alertProblem { log(.alertFailed, alertProblem) }
             try startEngine()
@@ -401,6 +403,10 @@ final class Recorder: NSObject, @unchecked Sendable {
         }
 
         on(UIApplication.didBecomeActiveNotification) { recorder, _ in
+            // If the app was killed while paused, its alert is still repeating. Not done at launch,
+            // because iOS can launch the app for an upload without the user knowing.
+            if !recorder.hasBeenOpened, recorder.state == .idle { recorder.cancelAlerts() }
+            recorder.hasBeenOpened = true
             guard recorder.state != .idle else { return }
             recorder.log(.appForeground)
             // The last resort: iOS lets an app start recording again once it's on screen.
