@@ -74,8 +74,8 @@ private final class SyncedPhone: @unchecked Sendable {
         let phone = try SyncedPhone(.offline)
         phone.syncer.start()
         for number in 1...3 { try phone.record("\(number)") }
-        #expect(try await phone.waits { $0.syncer.status.lastProblem == "offline" })
-        #expect(phone.syncer.status.pending == 3 && phone.server.stored.keys.isEmpty)
+        #expect(try await phone.waits { $0.syncer.status.lastProblem == "offline" && $0.syncer.status.pending == 3 })
+        #expect(phone.server.stored.keys.isEmpty)
         phone.server.mode = .working
         #expect(try await phone.waits { $0.syncer.status.stored == 3 })
         #expect(phone.server.stored.keys.count == 3)
@@ -113,6 +113,8 @@ private final class SyncedPhone: @unchecked Sendable {
         phone.syncer.start()
         #expect(try await phone.waits { $0.syncer.status.stored == 1 })
         #expect(phone.syncer.status.pending == 0)
+        // Found and sent once, not once for the launch and once for the scan.
+        #expect(try phone.savedItems.map(\.attempt) == [1])
     }
 
     @Test func aDamagedQueueIsRebuiltWithoutDuplicates() async throws {
